@@ -1,0 +1,37 @@
+plugins { id 'com.android.application' }
+android {
+    namespace 'com.eshan.nestnix'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'com.eshan.nestnix'
+        minSdk 24
+        targetSdk 34
+        versionCode 1
+        versionName '1.0.0'
+    }
+    signingConfigs {
+        release {
+            // Permanent release signing: keystore (base64) is in the repo,
+            // password comes only from GitHub Actions secrets.
+            storeFile file('../keystore/release.p12')
+            storePassword System.getenv('KEYSTORE_PASSWORD')
+            keyAlias System.getenv('KEY_ALIAS') ?: 'nestnix'
+            keyPassword System.getenv('KEY_PASSWORD') ?: System.getenv('KEYSTORE_PASSWORD')
+            storeType 'PKCS12'
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (System.getenv('KEYSTORE_PASSWORD')) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+    packaging { resources { excludes += ['META-INF/DEPENDENCIES', 'META-INF/LICENSE*', 'META-INF/NOTICE*'] } }
+}
+dependencies {
+    // Prebuilt TDLib (Telegram Database Library) for Android, BSL-1.0.
+    implementation 'io.github.tdlib-android:core:0.1.6'
+}
