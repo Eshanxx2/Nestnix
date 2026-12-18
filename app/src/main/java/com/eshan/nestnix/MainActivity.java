@@ -41,9 +41,8 @@ import java.util.Set;
 /**
  * Nestnix — Telegram cloud storage.
  * Each "folder" is a private Telegram channel created by this app
- * (description marker below). API ID/Hash are entered in-app only and
- * stored encrypted on-device (see SecureStore). Nothing secret is
- * hardcoded or sent anywhere except to Telegram via TDLib.
+ * (description marker below). API credentials are injected at build time from GitHub Actions
+ * secrets (BuildConfig); login is phone number + code only.
  */
 public class MainActivity extends Activity {
     private static final String MARKER = "Nestnix folder";
@@ -115,8 +114,8 @@ public class MainActivity extends Activity {
                         .putString("remote_message", fm).apply();
                 if (!en) {
                     showDisabled(fm);
-                } else if (store.get("api_id") == null || store.get("api_hash") == null) {
-                    showSetup();
+                } else if (BuildConfig.TELEGRAM_API_ID == 0 || BuildConfig.TELEGRAM_API_HASH.isEmpty()) {
+                    showSetupIncomplete();
                 } else {
                     showConnecting();
                     startClient();
@@ -175,31 +174,43 @@ public class MainActivity extends Activity {
     private void toast(String s) { runOnUiThread(() -> Toast.makeText(this, s, Toast.LENGTH_LONG).show()); }
 
     // ---------- Screens ----------
-    private void showSetup() {
-        header("Setup / সেটআপ",
-                "Telegram API ID ও API Hash শুধু এই ফোনেই থাকবে (encrypted)। "
-                + "কারো সাথে share করো না, chat-এও পাঠিও না।\n"
-                + "Get them from my.telegram.org → API development tools.");
-        EditText id = input("API ID (number)", InputType.TYPE_CLASS_NUMBER);
-        EditText hash = input("API Hash", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        EditText phone = input("Phone number (+8801…)", InputType.TYPE_CLASS_PHONE);
-        String savedPhone = store.prefs().getString("phone", "");
-        if (!savedPhone.isEmpty()) phone.setText(savedPhone);
-        root.addView(id); root.addView(hash); root.addView(phone);
-        root.addView(btn("Save & Login / লগইন", v -> {
-            String i = id.getText().toString().trim();
-            String h = hash.getText().toString().trim();
-            pendingPhone = phone.getText().toString().trim();
-            if (i.isEmpty() || h.isEmpty() || pendingPhone.isEmpty()) {
-                toast("সব ঘর পূরণ করো / Fill all fields"); return;
-            }
-            try { Integer.parseInt(i); } catch (Exception e) { toast("API ID must be a number"); return; }
-            store.put("api_id", i);
-            store.put("api_hash", h);
-            store.prefs().edit().putString("phone", pendingPhone).apply();
-            showConnecting();
-            startClient();
-        }));
+    private void showSetupIncomplete() {
+        loginHeader("সেটআপ বাকি আছে",
+                "অ্যাপের সেটআপ এখনো শেষ হয়নি। Owner-কে জানাও — "
+                + "GitHub repo-র secret-এ TELEGRAM_API_ID ও TELEGRAM_API_HASH বসাতে হবে।");
+    }
+
+    private void loginHeader(String title, String sub) {
+        root.removeAllViews();
+        TextView logo = tv("🪺", 64, ACCENT, true);
+        logo.setGravity(Gravity.CENTER);
+        root.addView(logo);
+        TextView name = tv("Nestnix", 40, TEXT, true);
+        name.setGravity(Gravity.CENTER);
+        root.addView(name);
+        TextView tag = tv("তোমার নিজের Telegram ক্লাউড", 15, MUTED, false);
+        tag.setGravity(Gravity.CENTER);
+        root.addView(tag);
+        TextView t = tv(title, 22, TEXT, true);
+        t.setPadding(0, dp(28), 0, dp(4));
+        root.addView(t);
+        if (sub != null) root.addView(tv(sub, 14, MUTED, false));
+        status = tv("", 14, ACCENT, false);
+        root.addView(status);
+    }
+
+    private EditText bigInput(String hint, int type) {
+        EditText e = input(hint, type);
+        e.setTextSize(20);
+        e.setPadding(dp(16), dp(18), dp(16), dp(18));
+        return e;
+    }
+
+    private Button bigBtn(String s, View.OnClickListener l) {
+        Button b = btn(s, l);
+        b.setTextSize(19);
+        b.setPadding(dp(16), dp(16), dp(16), dp(16));
+        return b;
     }
 
     private void showConnecting() {
@@ -207,27 +218,30 @@ public class MainActivity extends Activity {
     }
 
     private void showPhone() {
-        header("Phone Login", "তোমার Telegram নম্বর দাও (country code সহ)।");
-        EditText phone = input("+8801…", InputType.TYPE_CLASS_PHONE);
+        loginHeader("লগইন করো", "তোমার Telegram ফোন নম্বরটা দাও, কোড পাঠানো হবে।");
+        EditText phone = bigInput("01XXXXXXXXX", InputType.TYPE_CLASS_PHONE);
         String p = !pendingPhone.isEmpty() ? pendingPhone : store.prefs().getString("phone", "");
-        phone.setText(p);
+        phone.setText(p.isEmpty() ? "+880" : p);
+        phone.setSelection(phone.getText().length());
         root.addView(phone);
-        root.addView(btn("Send Code / কোড পাঠাও", v -> {
+        root.addView(bigBtn("লগইন  →", v -> {
             pendingPhone = phone.getText().toString().trim();
+            if (pendingPhone.length() < 11) { toast("সঠিক নম্বর দাও"); return; }
             store.prefs().edit().putString("phone", pendingPhone).apply();
             setStatus("কোড পাঠানো হচ্ছে…");
             send(new TdApi.SetAuthenticationPhoneNumber(pendingPhone, null), r -> {
                 if (r instanceof TdApi.Error) setStatus("Error: " + ((TdApi.Error) r).message);
             });
         }));
-        root.addView(ghostBtn("Change API ID/Hash", v -> resetSetup()));
     }
 
     private void showCode() {
-        header("Enter Code / কোড দাও", "Telegram app-এ আসা login code টা বসাও।");
-        EditText code = input("Code", InputType.TYPE_CLASS_NUMBER);
+        loginHeader("কোডটা দাও", "Telegram অ্যাপে আসা login code-টা এখানে বসাও।");
+        EditText code = bigInput("• • • • •", InputType.TYPE_CLASS_NUMBER);
+        code.setGravity(Gravity.CENTER);
+        code.setTextSize(28);
         root.addView(code);
-        root.addView(btn("Verify / যাচাই", v -> {
+        root.addView(bigBtn("যাচাই করো  ✓", v -> {
             setStatus("যাচাই হচ্ছে…");
             send(new TdApi.CheckAuthenticationCode(code.getText().toString().trim()), r -> {
                 if (r instanceof TdApi.Error) setStatus("Error: " + ((TdApi.Error) r).message);
@@ -236,20 +250,19 @@ public class MainActivity extends Activity {
     }
 
     private void showPassword() {
-        header("2-Step Password", "তোমার Telegram two-step verification password দাও।");
-        EditText pw = input("Password", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        loginHeader("পাসওয়ার্ড দাও", "তোমার Telegram two-step verification password-টা দাও।");
+        EditText pw = bigInput("Password", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         root.addView(pw);
-        root.addView(btn("Unlock", v ->
+        root.addView(bigBtn("Unlock  →", v ->
             send(new TdApi.CheckAuthenticationPassword(pw.getText().toString()), r -> {
                 if (r instanceof TdApi.Error) setStatus("Error: " + ((TdApi.Error) r).message);
             })));
     }
 
     private void resetSetup() {
-        store.remove("api_id"); store.remove("api_hash");
         if (client != null) { try { client.send(new TdApi.LogOut(), r -> {}); } catch (Exception ignored) {} }
-        client = null; ready = false;
-        showSetup();
+        client = null; ready = false; pendingPhone = "";
+        showPhone();
     }
 
     // ---------- TDLib ----------
@@ -279,9 +292,9 @@ public class MainActivity extends Activity {
     private void onAuth(TdApi.AuthorizationState s) {
         runOnUiThread(() -> {
             if (s instanceof TdApi.AuthorizationStateWaitTdlibParameters) {
-                String idStr = store.get("api_id");
-                String hash = store.get("api_hash");
-                if (idStr == null || hash == null) { showSetup(); return; }
+                if (BuildConfig.TELEGRAM_API_ID == 0 || BuildConfig.TELEGRAM_API_HASH.isEmpty()) {
+                    showSetupIncomplete(); return;
+                }
                 String dbKey = store.get("db_key");
                 if (dbKey == null) {
                     dbKey = java.util.UUID.randomUUID().toString() + java.util.UUID.randomUUID();
@@ -293,9 +306,9 @@ public class MainActivity extends Activity {
                         dir.getAbsolutePath(), dir.getAbsolutePath(),
                         dbKey.getBytes(java.nio.charset.StandardCharsets.UTF_8),
                         true, true, true, false,
-                        Integer.parseInt(idStr), hash,
+                        BuildConfig.TELEGRAM_API_ID, BuildConfig.TELEGRAM_API_HASH,
                         Locale.getDefault().toLanguageTag(),
-                        Build.MODEL, Build.VERSION.RELEASE, "1.0.0"), r -> {
+                        Build.MODEL, Build.VERSION.RELEASE, "1.1.0"), r -> {
                     if (r instanceof TdApi.Error) setStatus("Error: " + ((TdApi.Error) r).message);
                 });
             } else if (s instanceof TdApi.AuthorizationStateWaitPhoneNumber) {
@@ -332,7 +345,7 @@ public class MainActivity extends Activity {
                     .setNegativeButton("Cancel", null).show();
         }));
         root.addView(ghostBtn("🔄 Refresh", v -> loadFolders()));
-        root.addView(ghostBtn("Logout / API বদলাও", v -> resetSetup()));
+        root.addView(ghostBtn("Logout / লগআউট", v -> resetSetup()));
         loadFolders();
     }
 
@@ -415,7 +428,7 @@ public class MainActivity extends Activity {
                 root.addView(ghostBtn("📁  " + f.title, v -> openFolder(f)));
             }
             root.addView(ghostBtn("🔄 Refresh", v -> loadFolders()));
-            root.addView(ghostBtn("Logout / API বদলাও", v -> resetSetup()));
+            root.addView(ghostBtn("Logout / লগআউট", v -> resetSetup()));
         });
     }
 
