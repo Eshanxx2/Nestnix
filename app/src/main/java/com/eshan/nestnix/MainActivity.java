@@ -1728,7 +1728,11 @@ public class MainActivity extends Activity {
             it.name = "photo_" + m.id + ".jpg"; it.kind = "photo"; it.emoji = "🖼️";
             it.mime = "image/jpeg";
             for (TdApi.PhotoSize ps : sizes) {
-                if (ps.width <= 800) it.thumbFileId = ps.photo.id;
+                // Sharp grid cover: smallest size that is at least
+                // 800px wide (never upscale a tiny thumb when a
+                // larger one exists); fall back to largest below.
+                if (it.thumbFileId == 0 && ps.width >= 800)
+                    it.thumbFileId = ps.photo.id;
                 if (ps.width <= 1280) it.previewFileId = ps.photo.id;
             }
             if (it.thumbFileId == 0) it.thumbFileId = best.photo.id;
@@ -1800,22 +1804,35 @@ public class MainActivity extends Activity {
                 if (!q.isEmpty() && !it.name.toLowerCase(Locale.ROOT).contains(q)
                         && !tags.toLowerCase(Locale.ROOT).contains(q)) continue;
                 shown++;
+                if (gridView()) {
+                    // Gallery card IS the cover: fixed 4:5 aspect,
+                    // thumbnail fills it entirely, name/meta overlay
+                    // at the bottom. No tall empty white card.
+                    View gcard = gridCard(it, fmt, starred);
+                    int cols = Math.max(2, Math.min(4,
+                            store.prefs().getInt("columns", 2)));
+                    int col = (shown - 1) % cols;
+                    LinearLayout.LayoutParams gp = new LinearLayout.LayoutParams(0, -2, 1);
+                    gp.setMargins(col == 0 ? 0 : dp(6), dp(6),
+                            col == cols - 1 ? 0 : dp(6), dp(6));
+                    gcard.setLayoutParams(gp);
+                    if (col == 0) {
+                        gridRow = new LinearLayout(this);
+                        gridRow.setOrientation(LinearLayout.HORIZONTAL);
+                        gridRow.setTag("item");
+                        root.addView(gridRow);
+                    }
+                    if (gridRow != null) gridRow.addView(gcard);
+                    continue;
+                }
                 LinearLayout row = card(CARD_BG);
                 row.setTag("item");
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setGravity(Gravity.CENTER_VERTICAL);
-                if (gridView()) {
-                    // Cover fills the whole card edge-to-edge: no card
-                    // padding around the preview image.
-                    row.setPadding(0, 0, 0, dp(12));
-                    row.setClipToOutline(true);
-                }
-                row.addView(thumbView(it, gridView()));
+                row.addView(thumbView(it, false));
                 LinearLayout t = new LinearLayout(this);
                 t.setOrientation(LinearLayout.VERTICAL);
-                t.setPadding(gridView() ? dp(14) : dp(14),
-                        gridView() ? dp(10) : 0,
-                        gridView() ? dp(14) : 0, 0);
+                t.setPadding(dp(14), 0, 0, 0);
                 t.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
                 String selKey = it.chatId + ":" + it.messageId;
                 TextView name = tv((selected.contains(selKey) ? "☑ " : "")
@@ -1833,31 +1850,11 @@ public class MainActivity extends Activity {
                         + ("library".equals(screen) ? " • 📁 " + it.folderTitle : ""),
                         12, isOffline ? GREEN : MUTED, false));
                 row.addView(t);
-                if (!gridView())
-                    row.addView(tv("video".equals(it.kind) || "audio".equals(it.kind)
-                            ? "▶" : "›", 20, BLUE, true));
+                row.addView(tv("video".equals(it.kind) || "audio".equals(it.kind)
+                        ? "▶" : "›", 20, BLUE, true));
                 row.setOnClickListener(v -> openItem(it, items));
                 row.setOnLongClickListener(v -> { itemMenu(it); return true; });
-                int cols = Math.max(2, Math.min(4,
-                        store.prefs().getInt("columns", 2)));
-                if (gridView()) {
-                    row.setOrientation(LinearLayout.VERTICAL);
-                    row.setGravity(Gravity.START);
-                    int col = (shown - 1) % cols;
-                    LinearLayout.LayoutParams gp = new LinearLayout.LayoutParams(0, -2, 1);
-                    gp.setMargins(col == 0 ? 0 : dp(6), dp(6),
-                            col == cols - 1 ? 0 : dp(6), dp(6));
-                    row.setLayoutParams(gp);
-                    if (col == 0) {
-                        gridRow = new LinearLayout(this);
-                        gridRow.setOrientation(LinearLayout.HORIZONTAL);
-                        gridRow.setTag("item");
-                        root.addView(gridRow);
-                    }
-                    if (gridRow != null) gridRow.addView(row);
-                } else {
-                    root.addView(row);
-                }
+                root.addView(row);
             }
             int cols2 = Math.max(2, Math.min(4, store.prefs().getInt("columns", 2)));
             if (gridView() && shown % cols2 != 0 && gridRow != null) {
@@ -2242,6 +2239,55 @@ public class MainActivity extends Activity {
                             .setNegativeButton(T("Cancel"), null).show()));
         root.addView(pillBtn("⬅  Back to Home", CARD_BG, INK, v -> showHome()));
     }
+    /** Gallery grid card: the cover IS the card (4:5 aspect computed
+     *  from screen width / columns), thumbnail center-crop fills it
+     *  completely, filename + size/duration overlay on a bottom
+     *  gradient. No empty white space below the preview. */
+    private View gridCard(Item it, SimpleDateFormat fmt, Set<String> starred) {
+        int cols = Math.max(2, Math.min(4, store.prefs().getInt("columns", 2)));
+        float density = getResources().getDisplayMetrics().density;
+        int screenDp = (int) (getResources().getDisplayMetrics().widthPixels / density);
+        int cardWDp = (screenDp - 40 - (cols - 1) * 12) / cols;
+        int cardHDp = cardWDp * 5 / 4;
+        FrameLayout frame = new FrameLayout(this);
+        frame.setTag("item");
+        frame.setBackground(rounded(CARD_BG, 20));
+        frame.setClipToOutline(true);
+        frame.setElevation(dp(4));
+        View thumb = thumbView(it, true, cardHDp);
+        thumb.setLayoutParams(new FrameLayout.LayoutParams(-1, dp(cardHDp)));
+        frame.addView(thumb);
+        // Bottom gradient + name/meta overlay
+        LinearLayout overlay = new LinearLayout(this);
+        overlay.setOrientation(LinearLayout.VERTICAL);
+        overlay.setPadding(dp(10), dp(22), dp(10), dp(9));
+        GradientDrawable shade = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{Color.TRANSPARENT, Color.argb(190, 0, 0, 0)});
+        overlay.setBackground(shade);
+        String selKey = it.chatId + ":" + it.messageId;
+        TextView name = tv((selected.contains(selKey) ? "☑ " : "")
+                + (starred.contains(String.valueOf(it.messageId)) ? "⭐ " : "")
+                + it.name, 13, Color.WHITE, true);
+        name.setMaxLines(1);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        overlay.addView(name);
+        boolean isOffline = OfflineStore.get(this,
+                OfflineStore.key(it.chatId, it.messageId)) != null;
+        TextView meta = tv(humanSize(it.size)
+                + (it.duration > 0 ? " • ▶ " + (it.duration / 60) + ":"
+                        + String.format(Locale.US, "%02d", it.duration % 60) : "")
+                + (isOffline ? " • ⬇ Offline" : ""), 11, Color.WHITE, false);
+        meta.setMaxLines(1);
+        overlay.addView(meta);
+        FrameLayout.LayoutParams op = new FrameLayout.LayoutParams(-1, -2);
+        op.gravity = Gravity.BOTTOM;
+        overlay.setLayoutParams(op);
+        frame.addView(overlay);
+        frame.setOnClickListener(v -> openItem(it, items));
+        frame.setOnLongClickListener(v -> { itemMenu(it); return true; });
+        return frame;
+    }
     /** Preview thumbnail. Grid: the cover fills the WHOLE card
      *  edge-to-edge (photo and video alike, center-crop, no letterbox,
      *  no small centered box); list: 88dp square. Uses the largest
@@ -2254,17 +2300,21 @@ public class MainActivity extends Activity {
      *  Decoded bitmaps are memory-cached; TDLib caches the files in
      *  its app-private dir (never the gallery). */
     private View thumbView(Item it, boolean big) {
+        return thumbView(it, big, 0);
+    }
+    private View thumbView(Item it, boolean big, int heightDp) {
         int cols = Math.max(2, Math.min(4, store.prefs().getInt("columns", 2)));
         FrameLayout box = new FrameLayout(this);
         LinearLayout.LayoutParams bp = big
                 ? new LinearLayout.LayoutParams(-1,
-                        dp(cols <= 2 ? 210 : cols == 3 ? 150 : 118))
+                        dp(heightDp > 0 ? heightDp
+                                : cols <= 2 ? 210 : cols == 3 ? 150 : 118))
                 : new LinearLayout.LayoutParams(dp(88), dp(88));
         box.setLayoutParams(bp);
         GradientDrawable grad = new GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
                 new int[]{BLUE, Color.parseColor("#7C3AED")});
-        grad.setCornerRadius(dp(big ? 28 : 16));
+        grad.setCornerRadius(dp(big ? 20 : 16));
         box.setBackground(grad);
         box.setClipToOutline(true);
         ImageView iv = new ImageView(this);
@@ -2332,7 +2382,7 @@ public class MainActivity extends Activity {
     }
     private void applyThumb(TdApi.File f) {
         if (f.local == null || f.local.path == null) return;
-        Bitmap bmp = decodeSampledFile(f.local.path, 900);
+        Bitmap bmp = decodeSampledFile(f.local.path, 1200);
         if (bmp == null) return;
         if (thumbCache.size() > 90) thumbCache.clear();
         thumbCache.put(f.id, bmp);
