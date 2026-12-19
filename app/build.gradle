@@ -1,7 +1,7 @@
 plugins { id 'com.android.application' }
 android {
     namespace 'com.eshan.nestnix'
-    compileSdk 34
+    compileSdk 35
     defaultConfig {
         applicationId 'com.eshan.nestnix'
         minSdk 26
