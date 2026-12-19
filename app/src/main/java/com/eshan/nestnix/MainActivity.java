@@ -6,6 +6,8 @@ import android.content.ContentValues;
 import android.content.Intent;
 import android.database.Cursor;
 import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -13,9 +15,11 @@ import android.os.Environment;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.text.InputType;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
 import android.view.Gravity;
 import android.view.View;
-import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -32,6 +36,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
@@ -39,19 +44,31 @@ import java.util.Locale;
 import java.util.Set;
 
 /**
- * Nestnix — Telegram cloud storage.
+ * Nestnix — Telegram cloud storage (premium light UI, original design).
  * Each "folder" is a private Telegram channel created by this app
- * (description marker below). API credentials are injected at build time from GitHub Actions
- * secrets (BuildConfig); login is phone number + code only.
+ * (description marker below). API credentials are injected at build time
+ * from GitHub Actions secrets TG_API_ID/TG_API_HASH (BuildConfig);
+ * login is phone number + code only. Remote switch: switch.json in repo.
  */
 public class MainActivity extends Activity {
     private static final String MARKER = "Nestnix folder";
     private static final int PICK_FILE = 42;
-    private static final int BG = Color.parseColor("#0B1D26");
-    private static final int CARD = Color.parseColor("#12303F");
-    private static final int ACCENT = Color.parseColor("#2DD4BF");
-    private static final int TEXT = Color.WHITE;
-    private static final int MUTED = Color.parseColor("#9FB6C1");
+
+    // Premium light palette
+    private static final int INK = Color.parseColor("#101828");
+    private static final int MUTED = Color.parseColor("#667085");
+    private static final int BLUE = Color.parseColor("#1593E6");
+    private static final int GREEN = Color.parseColor("#0E9F6E");
+    private static final int ORANGE = Color.parseColor("#F97316");
+    private static final int PURPLE = Color.parseColor("#7C5CFC");
+    private static final int DARK = Color.parseColor("#101828");
+    private static final int CARD_BG = Color.WHITE;
+    private static final int CHIP_BG = Color.parseColor("#EEF4FA");
+    private static final int[] FOLDER_COLORS = {
+            Color.parseColor("#101828"), Color.parseColor("#F45B8A"),
+            Color.parseColor("#8A94A6"), Color.parseColor("#12B5A5"),
+            Color.parseColor("#F59E0B"), Color.parseColor("#7C5CFC"),
+            Color.parseColor("#1593E6"), Color.parseColor("#0E9F6E")};
 
     private SecureStore store;
     private Client client;
@@ -59,14 +76,19 @@ public class MainActivity extends Activity {
     private TextView status;
     private boolean ready = false;
     private String pendingPhone = "";
+    private String myName = "";
+    private String screen = "boot"; // home | folder | library | login
 
-    static class Folder { long chatId; String title; }
+    static class Folder { long chatId; String title; int count = -1; long size = 0; }
     static class Item {
-        long messageId; int fileId; String name; long size; int date; String kind;
+        long messageId; int fileId; String name; long size; int date;
+        String kind; String emoji; long chatId; String folderTitle;
     }
     private final List<Folder> folders = new ArrayList<>();
     private Folder currentFolder;
-    private final List<Item> items = new ArrayList<>();
+    private final List<Item> items = new ArrayList<>();      // current view
+    private final List<Item> allItems = new ArrayList<>();   // across folders (loaded)
+    private boolean statsLoaded = false;
     private final Set<Integer> downloading = new HashSet<>();
 
     @Override protected void onCreate(Bundle b) {
@@ -74,22 +96,27 @@ public class MainActivity extends Activity {
         store = new SecureStore(this);
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(BG);
-        root.setPadding(dp(18), dp(18), dp(18), dp(18));
+        root.setPadding(dp(20), dp(22), dp(20), dp(28));
         ScrollView sv = new ScrollView(this);
+        sv.setBackground(gradient());
         sv.addView(root);
         setContentView(sv);
         checkRemoteSwitch();
     }
 
-    /** Remote switch: owner can disable installed copies by setting
-     *  "enabled": false in switch.json in the GitHub repo.
-     *  Network failure fails open (app still works offline-first);
-     *  a previously seen disabled state stays disabled. */
+    private GradientDrawable gradient() {
+        GradientDrawable g = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{Color.parseColor("#EAF3FC"), Color.parseColor("#F4F7FA"),
+                        Color.parseColor("#FDF6EE")});
+        return g;
+    }
+
+    // ---------- Remote switch ----------
     private void checkRemoteSwitch() {
-        header("Nestnix", "Checking…");
+        screen = "login";
+        loginHeader("এক মুহূর্ত…", "Nestnix চালু হচ্ছে…");
         new Thread(() -> {
-            // Cached state is the fallback when fetch fails (offline).
             boolean enabled = !store.prefs().getBoolean("remote_disabled", false);
             String msg = store.prefs().getString("remote_message", "");
             try {
@@ -104,127 +131,160 @@ public class MainActivity extends Activity {
                 }
                 String body = sb.toString().replaceAll("\\s+", "");
                 if (body.contains("\"enabled\":false")) enabled = false;
+                else if (body.contains("\"enabled\":true")) enabled = true;
                 java.util.regex.Matcher m = java.util.regex.Pattern
                         .compile("\"message\":\"([^\"]*)\"").matcher(sb.toString());
                 if (m.find()) msg = m.group(1);
-            } catch (Exception ignored) { /* fail open */ }
+            } catch (Exception ignored) { /* fail open / cached state */ }
             final boolean en = enabled; final String fm = msg;
             runOnUiThread(() -> {
                 store.prefs().edit().putBoolean("remote_disabled", !en)
                         .putString("remote_message", fm).apply();
-                if (!en) {
-                    showDisabled(fm);
-                } else if (BuildConfig.TELEGRAM_API_ID == 0 || BuildConfig.TELEGRAM_API_HASH.isEmpty()) {
+                if (!en) showDisabled(fm);
+                else if (BuildConfig.TELEGRAM_API_ID == 0 || BuildConfig.TELEGRAM_API_HASH.isEmpty())
                     showSetupIncomplete();
-                } else {
-                    showConnecting();
-                    startClient();
-                }
+                else { showConnecting(); startClient(); }
             });
         }).start();
     }
 
     private void showDisabled(String msg) {
-        header("অ্যাপটি বন্ধ করা হয়েছে", msg == null || msg.isEmpty()
-                ? "এই app-টা owner বন্ধ করে দিয়েছে। / This app has been disabled by its owner."
-                : msg);
-        root.addView(btn("🔄 আবার চেক করো / Re-check", v -> checkRemoteSwitch()));
+        screen = "login";
+        loginHeader("অ্যাপটি বন্ধ করা হয়েছে", msg == null || msg.isEmpty()
+                ? "এই app-টা owner বন্ধ করে দিয়েছে।" : msg);
+        root.addView(pillBtn("🔄 আবার চেক করো", BLUE, Color.WHITE, v -> checkRemoteSwitch()));
     }
 
     // ---------- UI helpers ----------
     private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
+    private LinearLayout.LayoutParams lp(int w, int h, int top, int bottom) {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(w, h);
+        p.setMargins(0, dp(top), 0, dp(bottom));
+        return p;
+    }
+    private GradientDrawable rounded(int color, int radiusDp) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(color); g.setCornerRadius(dp(radiusDp));
+        return g;
+    }
     private TextView tv(String s, int sp, int color, boolean bold) {
         TextView t = new TextView(this);
         t.setText(s); t.setTextSize(sp); t.setTextColor(color);
-        if (bold) t.setTypeface(t.getTypeface(), android.graphics.Typeface.BOLD);
-        t.setPadding(0, dp(4), 0, dp(4));
+        if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
         return t;
+    }
+    /** Big heading with a colored accent tail. */
+    private TextView heading(String main, String accent, int accentColor) {
+        TextView t = new TextView(this);
+        SpannableString ss = new SpannableString(main + accent);
+        ss.setSpan(new ForegroundColorSpan(accentColor), main.length(),
+                main.length() + accent.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        t.setText(ss); t.setTextSize(30); t.setTextColor(INK);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setLineSpacing(0, 1.05f);
+        t.setLayoutParams(lp(-1, -2, 10, 4));
+        return t;
+    }
+    private TextView badge(String s) {
+        TextView t = tv(s, 13, INK, true);
+        t.setBackground(rounded(Color.WHITE, 999));
+        t.setPadding(dp(14), dp(7), dp(14), dp(7));
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, -2);
+        p.setMargins(0, dp(6), 0, dp(6)); t.setLayoutParams(p);
+        t.setElevation(dp(2));
+        return t;
+    }
+    private LinearLayout card(int bg) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setBackground(rounded(bg, 24));
+        c.setPadding(dp(18), dp(16), dp(18), dp(16));
+        c.setLayoutParams(lp(-1, -2, 8, 8));
+        c.setElevation(dp(3));
+        return c;
+    }
+    private TextView pillBtn(String s, int bg, int fg, View.OnClickListener l) {
+        TextView b = tv(s, 16, fg, true);
+        b.setGravity(Gravity.CENTER);
+        b.setBackground(rounded(bg, 999));
+        b.setPadding(dp(18), dp(14), dp(18), dp(14));
+        b.setLayoutParams(lp(-1, -2, 8, 8));
+        b.setOnClickListener(l);
+        return b;
     }
     private EditText input(String hint, int type) {
         EditText e = new EditText(this);
-        e.setHint(hint); e.setHintTextColor(MUTED); e.setTextColor(TEXT);
-        e.setInputType(type); e.setBackgroundColor(CARD);
-        e.setPadding(dp(12), dp(12), dp(12), dp(12));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-        lp.setMargins(0, dp(6), 0, dp(6)); e.setLayoutParams(lp);
+        e.setHint(hint); e.setHintTextColor(MUTED); e.setTextColor(INK);
+        e.setTextSize(16); e.setInputType(type);
+        e.setBackground(rounded(Color.WHITE, 999));
+        e.setPadding(dp(20), dp(15), dp(20), dp(15));
+        e.setLayoutParams(lp(-1, -2, 8, 8));
+        e.setElevation(dp(2));
         return e;
     }
-    private Button btn(String s, View.OnClickListener l) {
-        Button b = new Button(this);
-        b.setText(s); b.setTextColor(Color.parseColor("#06222B"));
-        b.setBackgroundColor(ACCENT); b.setOnClickListener(l);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-        lp.setMargins(0, dp(6), 0, dp(6)); b.setLayoutParams(lp);
-        return b;
+    private void setStatus(String s) {
+        runOnUiThread(() -> { if (status != null) status.setText(s); });
     }
-    private Button ghostBtn(String s, View.OnClickListener l) {
-        Button b = btn(s, l);
-        b.setBackgroundColor(CARD); b.setTextColor(TEXT);
-        return b;
+    private void toast(String s) {
+        runOnUiThread(() -> Toast.makeText(this, s, Toast.LENGTH_LONG).show());
     }
-    private void header(String title, String sub) {
-        root.removeAllViews();
-        root.addView(tv("🪺 Nestnix", 26, ACCENT, true));
-        root.addView(tv(title, 19, TEXT, true));
-        if (sub != null) root.addView(tv(sub, 13, MUTED, false));
-        status = tv("", 13, ACCENT, false);
-        root.addView(status);
-    }
-    private void setStatus(String s) { runOnUiThread(() -> { if (status != null) status.setText(s); }); }
-    private void toast(String s) { runOnUiThread(() -> Toast.makeText(this, s, Toast.LENGTH_LONG).show()); }
-
-    // ---------- Screens ----------
-    private void showSetupIncomplete() {
-        loginHeader("সেটআপ বাকি আছে",
-                "অ্যাপের সেটআপ এখনো শেষ হয়নি। Owner-কে জানাও — "
-                + "GitHub repo-র secret-এ TELEGRAM_API_ID ও TELEGRAM_API_HASH বসাতে হবে।");
+    private TextView statusView() {
+        status = tv("", 13, BLUE, false);
+        status.setLayoutParams(lp(-1, -2, 4, 4));
+        return status;
     }
 
+    // ---------- Login screens ----------
     private void loginHeader(String title, String sub) {
         root.removeAllViews();
-        TextView logo = tv("🪺", 64, ACCENT, true);
+        LinearLayout top = new LinearLayout(this);
+        top.setGravity(Gravity.CENTER);
+        top.addView(badge("🪺  Nestnix Cloud"));
+        root.addView(top);
+        TextView logo = tv("🪺", 72, INK, true);
         logo.setGravity(Gravity.CENTER);
+        logo.setLayoutParams(lp(-1, -2, 26, 0));
         root.addView(logo);
-        TextView name = tv("Nestnix", 40, TEXT, true);
+        TextView name = tv("Nestnix", 42, INK, true);
         name.setGravity(Gravity.CENTER);
         root.addView(name);
-        TextView tag = tv("তোমার নিজের Telegram ক্লাউড", 15, MUTED, false);
+        TextView tag = tv("তোমার নিজের Telegram, ", 16, MUTED, false);
         tag.setGravity(Gravity.CENTER);
         root.addView(tag);
-        TextView t = tv(title, 22, TEXT, true);
-        t.setPadding(0, dp(28), 0, dp(4));
-        root.addView(t);
-        if (sub != null) root.addView(tv(sub, 14, MUTED, false));
-        status = tv("", 14, ACCENT, false);
-        root.addView(status);
+        TextView h = heading("", "limitless cloud", BLUE);
+        h.setGravity(Gravity.CENTER);
+        root.addView(h);
+        LinearLayout c = card(CARD_BG);
+        c.addView(tv(title, 21, INK, true));
+        if (sub != null) {
+            TextView s = tv(sub, 14, MUTED, false);
+            s.setLayoutParams(lp(-1, -2, 6, 6));
+            c.addView(s);
+        }
+        root.addView(c);
+        root.addView(statusView());
     }
 
-    private EditText bigInput(String hint, int type) {
-        EditText e = input(hint, type);
-        e.setTextSize(20);
-        e.setPadding(dp(16), dp(18), dp(16), dp(18));
-        return e;
+    private void showSetupIncomplete() {
+        screen = "login";
+        loginHeader("সেটআপ বাকি আছে",
+                "অ্যাপের সেটআপ এখনো শেষ হয়নি। Owner-কে জানাও — "
+                + "GitHub repo-র secret-এ TG_API_ID ও TG_API_HASH বসাতে হবে।");
     }
-
-    private Button bigBtn(String s, View.OnClickListener l) {
-        Button b = btn(s, l);
-        b.setTextSize(19);
-        b.setPadding(dp(16), dp(16), dp(16), dp(16));
-        return b;
-    }
-
     private void showConnecting() {
-        header("Connecting…", "Telegram-এ connect হচ্ছে…");
+        screen = "login";
+        loginHeader("Connecting…", "Telegram-এ connect হচ্ছে…");
     }
-
     private void showPhone() {
+        screen = "login";
         loginHeader("লগইন করো", "তোমার Telegram ফোন নম্বরটা দাও, কোড পাঠানো হবে।");
-        EditText phone = bigInput("01XXXXXXXXX", InputType.TYPE_CLASS_PHONE);
+        EditText phone = input("01XXXXXXXXX", InputType.TYPE_CLASS_PHONE);
+        phone.setTextSize(20);
         String p = !pendingPhone.isEmpty() ? pendingPhone : store.prefs().getString("phone", "");
         phone.setText(p.isEmpty() ? "+880" : p);
         phone.setSelection(phone.getText().length());
         root.addView(phone);
-        root.addView(bigBtn("লগইন  →", v -> {
+        root.addView(pillBtn("লগইন  →", DARK, Color.WHITE, v -> {
             pendingPhone = phone.getText().toString().trim();
             if (pendingPhone.length() < 11) { toast("সঠিক নম্বর দাও"); return; }
             store.prefs().edit().putString("phone", pendingPhone).apply();
@@ -234,34 +294,34 @@ public class MainActivity extends Activity {
             });
         }));
     }
-
     private void showCode() {
+        screen = "login";
         loginHeader("কোডটা দাও", "Telegram অ্যাপে আসা login code-টা এখানে বসাও।");
-        EditText code = bigInput("• • • • •", InputType.TYPE_CLASS_NUMBER);
-        code.setGravity(Gravity.CENTER);
-        code.setTextSize(28);
+        EditText code = input("• • • • •", InputType.TYPE_CLASS_NUMBER);
+        code.setGravity(Gravity.CENTER); code.setTextSize(28);
         root.addView(code);
-        root.addView(bigBtn("যাচাই করো  ✓", v -> {
+        root.addView(pillBtn("যাচাই করো  ✓", DARK, Color.WHITE, v -> {
             setStatus("যাচাই হচ্ছে…");
             send(new TdApi.CheckAuthenticationCode(code.getText().toString().trim()), r -> {
                 if (r instanceof TdApi.Error) setStatus("Error: " + ((TdApi.Error) r).message);
             });
         }));
     }
-
     private void showPassword() {
+        screen = "login";
         loginHeader("পাসওয়ার্ড দাও", "তোমার Telegram two-step verification password-টা দাও।");
-        EditText pw = bigInput("Password", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        EditText pw = input("Password",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         root.addView(pw);
-        root.addView(bigBtn("Unlock  →", v ->
+        root.addView(pillBtn("Unlock  →", DARK, Color.WHITE, v ->
             send(new TdApi.CheckAuthenticationPassword(pw.getText().toString()), r -> {
                 if (r instanceof TdApi.Error) setStatus("Error: " + ((TdApi.Error) r).message);
             })));
     }
-
     private void resetSetup() {
         if (client != null) { try { client.send(new TdApi.LogOut(), r -> {}); } catch (Exception ignored) {} }
-        client = null; ready = false; pendingPhone = "";
+        client = null; ready = false; pendingPhone = ""; myName = "";
+        folders.clear(); allItems.clear(); statsLoaded = false;
         showPhone();
     }
 
@@ -272,23 +332,20 @@ public class MainActivity extends Activity {
         client.send(f, r -> runOnUiThread(() -> cb.on(r)),
                 e -> runOnUiThread(() -> setStatus("Error: " + e.getMessage())));
     }
-
     private void startClient() {
         if (client != null) return;
-        try { System.loadLibrary("tdjni"); } catch (Throwable t) { setStatus("TDLib load failed: " + t.getMessage()); return; }
+        try { System.loadLibrary("tdjni"); }
+        catch (Throwable t) { setStatus("TDLib load failed: " + t.getMessage()); return; }
         client = Client.create(obj -> {
-            if (obj instanceof TdApi.UpdateAuthorizationState) {
+            if (obj instanceof TdApi.UpdateAuthorizationState)
                 onAuth(((TdApi.UpdateAuthorizationState) obj).authorizationState);
-            } else if (obj instanceof TdApi.UpdateFile) {
+            else if (obj instanceof TdApi.UpdateFile)
                 onFileUpdate(((TdApi.UpdateFile) obj).file);
-            }
         }, e -> {}, e -> {});
-        // Kick TDLib so it emits the first authorization state.
         send(new TdApi.GetAuthorizationState(), r -> {
             if (r instanceof TdApi.AuthorizationState) onAuth((TdApi.AuthorizationState) r);
         });
     }
-
     private void onAuth(TdApi.AuthorizationState s) {
         runOnUiThread(() -> {
             if (s instanceof TdApi.AuthorizationStateWaitTdlibParameters) {
@@ -308,7 +365,7 @@ public class MainActivity extends Activity {
                         true, true, true, false,
                         BuildConfig.TELEGRAM_API_ID, BuildConfig.TELEGRAM_API_HASH,
                         Locale.getDefault().toLanguageTag(),
-                        Build.MODEL, Build.VERSION.RELEASE, "1.1.0"), r -> {
+                        Build.MODEL, Build.VERSION.RELEASE, "1.2.0"), r -> {
                     if (r instanceof TdApi.Error) setStatus("Error: " + ((TdApi.Error) r).message);
                 });
             } else if (s instanceof TdApi.AuthorizationStateWaitPhoneNumber) {
@@ -324,6 +381,13 @@ public class MainActivity extends Activity {
                 showPassword();
             } else if (s instanceof TdApi.AuthorizationStateReady) {
                 ready = true;
+                send(new TdApi.GetMe(), r -> {
+                    if (r instanceof TdApi.User) {
+                        TdApi.User u = (TdApi.User) r;
+                        myName = u.firstName == null ? "" : u.firstName;
+                        if ("home".equals(screen)) renderHome();
+                    }
+                });
                 showHome();
             } else if (s instanceof TdApi.AuthorizationStateClosed) {
                 client = null; ready = false;
@@ -334,21 +398,271 @@ public class MainActivity extends Activity {
         });
     }
 
-    // ---------- Home / folders ----------
+    // ---------- Home ----------
+    private String greeting() {
+        int h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+        if (h < 12) return "শুভ সকাল";
+        if (h < 17) return "শুভ দুপুর";
+        if (h < 20) return "শুভ সন্ধ্যা";
+        return "শুভ রাত্রি";
+    }
     private void showHome() {
+        screen = "home";
         currentFolder = null;
-        header("আমার Folder / My Folders", "প্রতিটা folder = তোমার নিজের private Telegram channel।");
-        root.addView(btn("➕ New Folder / নতুন folder", v -> {
-            EditText name = input("Folder name", InputType.TYPE_CLASS_TEXT);
-            new AlertDialog.Builder(this).setTitle("New Folder").setView(name)
-                    .setPositiveButton("Create", (d, w) -> createFolder(name.getText().toString().trim()))
-                    .setNegativeButton("Cancel", null).show();
-        }));
-        root.addView(ghostBtn("🔄 Refresh", v -> loadFolders()));
-        root.addView(ghostBtn("Logout / লগআউট", v -> resetSetup()));
+        renderHome();
         loadFolders();
     }
+    private long totalSize() { long t = 0; for (Item i : allItems) t += i.size; return t; }
 
+    private void renderHome() {
+        if (!"home".equals(screen)) return;
+        root.removeAllViews();
+        root.addView(badge("🏠  Home"));
+        root.addView(heading("তোমার পুরো cloud\n", "এক নজরে", GREEN));
+        TextView sub = tv("Search, upload আর যেকোনো file খোলো সেকেন্ডেই।", 14, MUTED, false);
+        root.addView(sub);
+        root.addView(statusView());
+
+        LinearLayout greet = card(CARD_BG);
+        greet.addView(tv(greeting(), 13, MUTED, false));
+        greet.addView(tv(myName.isEmpty() ? "Nestnix" : myName, 24, INK, true));
+        EditText search = input("🔍  Search files, photos…", InputType.TYPE_CLASS_TEXT);
+        greet.addView(search);
+        search.setOnEditorActionListener((v, a, e) -> {
+            showLibrary("search", "🔍 Search: " + search.getText().toString().trim(),
+                    search.getText().toString().trim());
+            return true;
+        });
+
+        // Dark storage card
+        LinearLayout dark = card(DARK);
+        LinearLayout darkTop = new LinearLayout(this);
+        darkTop.setOrientation(LinearLayout.HORIZONTAL);
+        TextView usedLbl = tv("🪺 Nestnix-এ ব্যবহৃত", 14, Color.parseColor("#C7D2E0"), true);
+        usedLbl.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+        darkTop.addView(usedLbl);
+        TextView pro = tv("CLOUD", 11, Color.WHITE, true);
+        pro.setBackground(rounded(Color.parseColor("#2A3648"), 999));
+        pro.setPadding(dp(10), dp(4), dp(10), dp(4));
+        darkTop.addView(pro);
+        dark.addView(darkTop);
+        dark.addView(tv(statsLoaded ? humanSize(totalSize()) : "—", 40, Color.WHITE, true));
+        dark.addView(tv(statsLoaded
+                ? allItems.size() + " files • " + folders.size() + " folders"
+                : "হিসাব লোড হচ্ছে…", 14, Color.parseColor("#C7D2E0"), false));
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setLayoutParams(lp(-1, -2, 12, 2));
+        TextView up = pillBtn("⬆  Upload", Color.WHITE, INK, v -> uploadFromHome());
+        up.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+        TextView fo = pillBtn("📁  Folder", Color.parseColor("#2A3648"), Color.WHITE,
+                v -> promptNewFolder());
+        LinearLayout.LayoutParams foLp = new LinearLayout.LayoutParams(0, -2, 1);
+        foLp.setMargins(dp(10), dp(8), 0, dp(8));
+        fo.setLayoutParams(foLp);
+        btnRow.addView(up); btnRow.addView(fo);
+        dark.addView(btnRow);
+        greet.addView(dark);
+        root.addView(greet);
+
+        // Folders grid
+        LinearLayout fh = new LinearLayout(this);
+        fh.setOrientation(LinearLayout.HORIZONTAL);
+        fh.setLayoutParams(lp(-1, -2, 14, 4));
+        TextView ft = tv("Folders", 20, INK, true);
+        ft.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+        fh.addView(ft);
+        fh.addView(tv(String.valueOf(folders.size()), 16, MUTED, true));
+        root.addView(fh);
+        if (folders.isEmpty()) {
+            LinearLayout empty = card(CARD_BG);
+            empty.addView(tv("এখনো কোনো folder নেই।", 15, INK, true));
+            empty.addView(tv("উপরে Folder বাটনে চাপ দিয়ে প্রথম folder বানাও — "
+                    + "প্রতিটা folder তোমার নিজের private Telegram channel।", 13, MUTED, false));
+            root.addView(empty);
+        }
+        for (int i = 0; i < folders.size(); i += 2) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.addView(folderCard(folders.get(i), i));
+            if (i + 1 < folders.size()) row.addView(folderCard(folders.get(i + 1), i + 1));
+            else {
+                View spacer = new View(this);
+                spacer.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1));
+                row.addView(spacer);
+            }
+            root.addView(row);
+        }
+
+        // Library
+        TextView libT = tv("Library", 20, INK, true);
+        libT.setLayoutParams(lp(-1, -2, 16, 4));
+        root.addView(libT);
+        LinearLayout lib = card(CARD_BG);
+        lib.addView(libraryRow("🖼️", "Photos & videos", "সব folder থেকে",
+                v -> showLibrary("media", "🖼️ Photos & videos", "")));
+        lib.addView(divider());
+        lib.addView(libraryRow("🎵", "Music", "গান ও audio",
+                v -> showLibrary("audio", "🎵 Music", "")));
+        lib.addView(divider());
+        lib.addView(libraryRow("📄", "Documents", "সব document",
+                v -> showLibrary("doc", "📄 Documents", "")));
+        lib.addView(divider());
+        lib.addView(libraryRow("⭐", "Starred", "file-এ long-press করে star দাও",
+                v -> showLibrary("starred", "⭐ Starred", "")));
+        root.addView(lib);
+
+        // Private vault row
+        LinearLayout vault = card(CARD_BG);
+        vault.setOrientation(LinearLayout.HORIZONTAL);
+        vault.setGravity(Gravity.CENTER_VERTICAL);
+        TextView lock = tv("🔒", 20, INK, true);
+        lock.setBackground(rounded(DARK, 16));
+        lock.setPadding(dp(12), dp(10), dp(12), dp(10));
+        vault.addView(lock);
+        LinearLayout vt = new LinearLayout(this);
+        vt.setOrientation(LinearLayout.VERTICAL);
+        vt.setPadding(dp(14), 0, 0, 0);
+        vt.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+        vt.addView(tv("Private Vault", 16, INK, true));
+        vt.addView(tv("আলাদা private folder • PIN শীঘ্রই আসছে", 12, GREEN, false));
+        vault.addView(vt);
+        vault.addView(tv("›", 24, MUTED, true));
+        vault.setOnClickListener(v -> openVault());
+        root.addView(vault);
+
+        // By type / storage
+        root.addView(heading("Storage\n", "by type", BLUE));
+        root.addView(byTypeCard());
+
+        root.addView(pillBtn("🔄 Refresh", Color.WHITE, INK, v -> loadFolders()));
+        root.addView(pillBtn("Logout / লগআউট", CHIP_BG, MUTED, v -> resetSetup()));
+    }
+
+    private View divider() {
+        View d = new View(this);
+        d.setBackgroundColor(Color.parseColor("#EAEEF3"));
+        d.setLayoutParams(lp(-1, dp(1), 6, 6));
+        return d;
+    }
+    private LinearLayout folderCard(Folder f, int idx) {
+        LinearLayout c = card(CARD_BG);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, -2, 1);
+        p.setMargins(idx % 2 == 0 ? 0 : dp(6), dp(6), idx % 2 == 0 ? dp(6) : 0, dp(6));
+        c.setLayoutParams(p);
+        TextView icon = tv("📁", 30, Color.WHITE, true);
+        icon.setGravity(Gravity.CENTER);
+        icon.setBackground(rounded(FOLDER_COLORS[idx % FOLDER_COLORS.length], 16));
+        icon.setPadding(dp(6), dp(10), dp(6), dp(10));
+        LinearLayout.LayoutParams ip = new LinearLayout.LayoutParams(dp(64), -2);
+        icon.setLayoutParams(ip);
+        c.addView(icon);
+        TextView name = tv(f.title, 16, INK, true);
+        name.setMaxLines(1);
+        name.setLayoutParams(lp(-1, -2, 10, 0));
+        c.addView(name);
+        c.addView(tv(f.count < 0 ? "লোড হচ্ছে…" : f.count + " files", 12, MUTED, false));
+        c.setOnClickListener(v -> openFolder(f));
+        return c;
+    }
+    private LinearLayout libraryRow(String emoji, String title, String sub,
+                                    View.OnClickListener l) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(8), 0, dp(8));
+        TextView chip = tv(emoji, 18, INK, false);
+        chip.setBackground(rounded(CHIP_BG, 14));
+        chip.setPadding(dp(11), dp(9), dp(11), dp(9));
+        row.addView(chip);
+        LinearLayout t = new LinearLayout(this);
+        t.setOrientation(LinearLayout.VERTICAL);
+        t.setPadding(dp(14), 0, 0, 0);
+        t.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+        t.addView(tv(title, 16, INK, true));
+        t.addView(tv(sub, 12, MUTED, false));
+        row.addView(t);
+        row.addView(tv("›", 24, MUTED, true));
+        row.setOnClickListener(l);
+        return row;
+    }
+    private LinearLayout byTypeCard() {
+        LinearLayout c = card(CARD_BG);
+        String[] kinds = {"photo", "video", "audio", "doc"};
+        String[] labels = {"Photos", "Videos", "Audio", "Documents"};
+        String[] emojis = {"🖼️", "🎬", "🎵", "📄"};
+        int[] colors = {GREEN, PURPLE, ORANGE, BLUE};
+        long[] sizes = new long[4]; int[] counts = new int[4];
+        for (Item i : allItems)
+            for (int k = 0; k < 4; k++)
+                if (kinds[k].equals(i.kind)) { sizes[k] += i.size; counts[k]++; }
+        long total = Math.max(1, totalSize());
+        // Segmented bar
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setLayoutParams(lp(-1, dp(12), 4, 12));
+        boolean any = false;
+        for (int k = 0; k < 4; k++) {
+            if (sizes[k] == 0) continue;
+            any = true;
+            View seg = new View(this);
+            seg.setBackground(rounded(colors[k], 999));
+            seg.setLayoutParams(new LinearLayout.LayoutParams(0, dp(12),
+                    Math.max(1f, sizes[k] * 100f / total)));
+            bar.addView(seg);
+        }
+        if (!any) {
+            View seg = new View(this);
+            seg.setBackground(rounded(CHIP_BG, 999));
+            seg.setLayoutParams(new LinearLayout.LayoutParams(-1, dp(12)));
+            bar.addView(seg);
+        }
+        c.addView(bar);
+        for (int k = 0; k < 4; k++) {
+            final int kk = k;
+            LinearLayout row = libraryRow(emojis[k], labels[k],
+                    statsLoaded ? counts[k] + " files • " + (sizes[k] * 100 / total) + "%"
+                            : "লোড হচ্ছে…",
+                    v -> showLibrary(kinds[kk], emojis[kk] + " " + labels[kk], ""));
+            TextView sz = tv(statsLoaded ? humanSize(sizes[k]) : "—", 15, INK, true);
+            row.addView(sz, row.getChildCount() - 1);
+            c.addView(row);
+            if (k < 3) c.addView(divider());
+        }
+        return c;
+    }
+
+    private void promptNewFolder() {
+        EditText name = input("Folder name", InputType.TYPE_CLASS_TEXT);
+        new AlertDialog.Builder(this).setTitle("নতুন Folder").setView(name)
+                .setPositiveButton("Create", (d, w) -> createFolder(name.getText().toString().trim()))
+                .setNegativeButton("Cancel", null).show();
+    }
+    private void uploadFromHome() {
+        if (folders.isEmpty()) { toast("আগে একটা folder বানাও"); return; }
+        String[] names = new String[folders.size()];
+        for (int i = 0; i < folders.size(); i++) names[i] = folders.get(i).title;
+        new AlertDialog.Builder(this).setTitle("কোন folder-এ upload করবে?")
+                .setItems(names, (d, w) -> {
+                    currentFolder = folders.get(w);
+                    pickFile();
+                }).show();
+    }
+    private void pickFile() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.setType("*/*"); i.addCategory(Intent.CATEGORY_OPENABLE);
+        startActivityForResult(i, PICK_FILE);
+    }
+    private void openVault() {
+        for (Folder f : folders)
+            if (f.title.toLowerCase(Locale.ROOT).contains("vault")) { openFolder(f); return; }
+        new AlertDialog.Builder(this).setTitle("🔒 Private Vault")
+                .setMessage("Vault-এর জন্য আলাদা একটা private folder বানানো হবে।")
+                .setPositiveButton("বানাও", (d, w) -> createFolder("Private Vault"))
+                .setNegativeButton("Cancel", null).show();
+    }
+
+    // ---------- Folder loading / stats ----------
     private void createFolder(String name) {
         if (name.isEmpty()) { toast("Folder-এর নাম দাও"); return; }
         setStatus("Folder তৈরি হচ্ছে…");
@@ -356,17 +670,18 @@ public class MainActivity extends Activity {
                 MARKER + " — private cloud storage (Nestnix)", null, 0, false), r -> {
             if (r instanceof TdApi.Chat) {
                 TdApi.Chat c = (TdApi.Chat) r;
-                Set<String> saved = new HashSet<>(store.prefs().getStringSet("folder_ids", new HashSet<>()));
+                Set<String> saved = new HashSet<>(
+                        store.prefs().getStringSet("folder_ids", new HashSet<>()));
                 saved.add(String.valueOf(c.id));
                 store.prefs().edit().putStringSet("folder_ids", saved).apply();
                 toast("Folder তৈরি হয়েছে ✅");
+                screen = "home";
                 loadFolders();
             } else if (r instanceof TdApi.Error) {
                 setStatus("Error: " + ((TdApi.Error) r).message);
             }
         });
     }
-
     private void loadFolders() {
         setStatus("Folder লোড হচ্ছে…");
         send(new TdApi.GetChats(new TdApi.ChatListMain(), 200), r -> {
@@ -377,7 +692,7 @@ public class MainActivity extends Activity {
             long[] ids = ((TdApi.Chats) r).chatIds;
             Set<String> saved = store.prefs().getStringSet("folder_ids", new HashSet<>());
             List<Folder> found = new ArrayList<>();
-            if (ids.length == 0) { renderFolders(found); return; }
+            if (ids.length == 0) { onFoldersLoaded(found); return; }
             final int[] pending = {ids.length};
             for (long id : ids) {
                 send(new TdApi.GetChat(id), cr -> {
@@ -388,7 +703,7 @@ public class MainActivity extends Activity {
                             if (saved.contains(String.valueOf(c.id))) {
                                 Folder f = new Folder(); f.chatId = c.id; f.title = c.title;
                                 found.add(f);
-                                if (--pending[0] == 0) renderFolders(found);
+                                if (--pending[0] == 0) onFoldersLoaded(found);
                                 return;
                             }
                             long sgId = ((TdApi.ChatTypeSupergroup) c.type).supergroupId;
@@ -399,51 +714,57 @@ public class MainActivity extends Activity {
                                     Folder f = new Folder(); f.chatId = c.id; f.title = c.title;
                                     found.add(f);
                                 }
-                                if (--pending[0] == 0) renderFolders(found);
+                                if (--pending[0] == 0) onFoldersLoaded(found);
                             });
                             return;
                         }
                     }
-                    if (--pending[0] == 0) renderFolders(found);
+                    if (--pending[0] == 0) onFoldersLoaded(found);
                 });
             }
         });
     }
-
-    private void renderFolders(List<Folder> found) {
+    private void onFoldersLoaded(List<Folder> found) {
         folders.clear(); folders.addAll(found);
-        runOnUiThread(() -> {
-            // Rebuild keeping header/buttons: easiest is full home redraw minus reload.
-            header("আমার Folder / My Folders",
-                    "📊 Dashboard: " + folders.size() + " folder(s) • প্রতিটা folder = private Telegram channel");
-            root.addView(btn("➕ New Folder / নতুন folder", v -> {
-                EditText name = input("Folder name", InputType.TYPE_CLASS_TEXT);
-                new AlertDialog.Builder(this).setTitle("New Folder").setView(name)
-                        .setPositiveButton("Create", (d, w) -> createFolder(name.getText().toString().trim()))
-                        .setNegativeButton("Cancel", null).show();
-            }));
-            if (folders.isEmpty())
-                root.addView(tv("এখনো কোনো folder নেই। উপরে New Folder চাপ দাও।", 14, MUTED, false));
-            for (Folder f : folders) {
-                root.addView(ghostBtn("📁  " + f.title, v -> openFolder(f)));
-            }
-            root.addView(ghostBtn("🔄 Refresh", v -> loadFolders()));
-            root.addView(ghostBtn("Logout / লগআউট", v -> resetSetup()));
-        });
+        statsLoaded = false;
+        renderHome();
+        loadStats();
+    }
+    /** Real counts/sizes from each folder's latest 100 files. */
+    private void loadStats() {
+        allItems.clear();
+        if (folders.isEmpty()) { statsLoaded = true; renderHome(); return; }
+        final int[] pending = {folders.size()};
+        for (Folder f : folders) {
+            send(new TdApi.GetChatHistory(f.chatId, 0, 0, 100, false), r -> {
+                f.count = 0; f.size = 0;
+                if (r instanceof TdApi.Messages) {
+                    for (TdApi.Message m : ((TdApi.Messages) r).messages) {
+                        Item it = parseItem(m, f);
+                        if (it != null) { allItems.add(it); f.count++; f.size += it.size; }
+                    }
+                }
+                if (--pending[0] == 0) {
+                    statsLoaded = true;
+                    setStatus("");
+                    renderHome();
+                }
+            });
+        }
     }
 
-    // ---------- Folder / files ----------
+    // ---------- Folder / library file lists ----------
     private void openFolder(Folder f) {
+        screen = "folder";
         currentFolder = f;
-        header("📁 " + f.title, "File-এ চাপ দিলে Downloads-এ download হবে।");
-        EditText search = input("🔍 Search files…", InputType.TYPE_CLASS_TEXT);
+        root.removeAllViews();
+        root.addView(badge("📁  Folder"));
+        root.addView(heading(f.title + "\n", "এর file গুলো", ORANGE));
+        root.addView(statusView());
+        EditText search = input("🔍  Search files…", InputType.TYPE_CLASS_TEXT);
         root.addView(search);
-        root.addView(btn("⬆️ Upload File", v -> {
-            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-            i.setType("*/*"); i.addCategory(Intent.CATEGORY_OPENABLE);
-            startActivityForResult(i, PICK_FILE);
-        }));
-        root.addView(ghostBtn("⬅️ Back to Folders", v -> showHome()));
+        root.addView(pillBtn("⬆  Upload File", DARK, Color.WHITE, v -> pickFile()));
+        root.addView(pillBtn("⬅  Back to Home", Color.WHITE, INK, v -> showHome()));
         search.addTextChangedListener(new android.text.TextWatcher() {
             public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
             public void onTextChanged(CharSequence s, int a, int b, int c) { renderItems(s.toString()); }
@@ -451,7 +772,6 @@ public class MainActivity extends Activity {
         });
         loadFiles();
     }
-
     private void loadFiles() {
         if (currentFolder == null) return;
         setStatus("File লোড হচ্ছে…");
@@ -459,68 +779,124 @@ public class MainActivity extends Activity {
             items.clear();
             if (r instanceof TdApi.Messages) {
                 for (TdApi.Message m : ((TdApi.Messages) r).messages) {
-                    Item it = parseItem(m);
+                    Item it = parseItem(m, currentFolder);
                     if (it != null) items.add(it);
                 }
                 long total = 0; for (Item it : items) total += it.size;
-                setStatus(items.size() + " file(s) • মোট " + humanSize(total));
+                setStatus(items.size() + " files • মোট " + humanSize(total)
+                        + " • file-এ চাপ দিলে download, long-press = ⭐");
             } else if (r instanceof TdApi.Error) {
                 setStatus("Error: " + ((TdApi.Error) r).message);
             }
             renderItems("");
         });
     }
-
-    private Item parseItem(TdApi.Message m) {
+    private void showLibrary(String filter, String title, String query) {
+        screen = "library";
+        items.clear();
+        Set<String> starred = store.prefs().getStringSet("starred", new HashSet<>());
+        for (Item i : allItems) {
+            boolean ok;
+            switch (filter) {
+                case "media": ok = "photo".equals(i.kind) || "video".equals(i.kind); break;
+                case "starred": ok = starred.contains(String.valueOf(i.messageId)); break;
+                case "search": ok = i.name.toLowerCase(Locale.ROOT)
+                        .contains(query.toLowerCase(Locale.ROOT)); break;
+                default: ok = filter.equals(i.kind);
+            }
+            if (ok) items.add(i);
+        }
+        root.removeAllViews();
+        root.addView(badge("📚  Library"));
+        root.addView(heading(title + "\n", items.size() + " files", BLUE));
+        root.addView(statusView());
+        if (!statsLoaded) setStatus("এখনো সব folder লোড হয়নি — Home-এ গিয়ে Refresh করো।");
+        root.addView(pillBtn("⬅  Back to Home", Color.WHITE, INK, v -> showHome()));
+        renderItems("");
+    }
+    private Item parseItem(TdApi.Message m, Folder f) {
         Item it = new Item();
         it.messageId = m.id; it.date = m.date;
+        it.chatId = f.chatId; it.folderTitle = f.title;
         TdApi.MessageContent c = m.content;
         if (c instanceof TdApi.MessageDocument) {
             TdApi.Document d = ((TdApi.MessageDocument) c).document;
             it.fileId = d.document.id; it.size = d.document.size;
-            it.name = d.fileName; it.kind = "📄";
+            it.name = d.fileName; it.kind = "doc"; it.emoji = "📄";
         } else if (c instanceof TdApi.MessagePhoto) {
             TdApi.PhotoSize[] sizes = ((TdApi.MessagePhoto) c).photo.sizes;
             if (sizes.length == 0) return null;
             TdApi.PhotoSize best = sizes[sizes.length - 1];
             it.fileId = best.photo.id; it.size = best.photo.size;
-            it.name = "photo_" + m.id + ".jpg"; it.kind = "🖼️";
+            it.name = "photo_" + m.id + ".jpg"; it.kind = "photo"; it.emoji = "🖼️";
         } else if (c instanceof TdApi.MessageVideo) {
             TdApi.Video v = ((TdApi.MessageVideo) c).video;
             it.fileId = v.video.id; it.size = v.video.size;
-            it.name = (v.fileName == null || v.fileName.isEmpty()) ? "video_" + m.id + ".mp4" : v.fileName;
-            it.kind = "🎬";
+            it.name = (v.fileName == null || v.fileName.isEmpty())
+                    ? "video_" + m.id + ".mp4" : v.fileName;
+            it.kind = "video"; it.emoji = "🎬";
         } else if (c instanceof TdApi.MessageAudio) {
             TdApi.Audio a = ((TdApi.MessageAudio) c).audio;
             it.fileId = a.audio.id; it.size = a.audio.size;
-            it.name = a.fileName; it.kind = "🎵";
-        } else {
-            return null;
-        }
+            it.name = a.fileName; it.kind = "audio"; it.emoji = "🎵";
+        } else return null;
         if (it.name == null || it.name.isEmpty()) it.name = "file_" + m.id;
         return it;
     }
-
     private void renderItems(String query) {
         runOnUiThread(() -> {
-            // Remove old item rows (tagged) then add fresh ones.
-            for (int i = root.getChildCount() - 1; i >= 0; i--) {
+            for (int i = root.getChildCount() - 1; i >= 0; i--)
                 if ("item".equals(root.getChildAt(i).getTag())) root.removeViewAt(i);
-            }
             String q = query.toLowerCase(Locale.ROOT);
             SimpleDateFormat fmt = new SimpleDateFormat("dd MMM yyyy", Locale.getDefault());
+            Set<String> starred = store.prefs().getStringSet("starred", new HashSet<>());
+            int shown = 0;
             for (Item it : items) {
                 if (!q.isEmpty() && !it.name.toLowerCase(Locale.ROOT).contains(q)) continue;
-                Button b = ghostBtn(it.kind + "  " + it.name + "\n" + humanSize(it.size)
-                        + " • " + fmt.format(new Date(it.date * 1000L)) + " • ⬇️ Download",
-                        v -> download(it));
-                b.setTag("item");
-                b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-                root.addView(b);
+                shown++;
+                LinearLayout row = card(CARD_BG);
+                row.setTag("item");
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                TextView chip = tv(it.emoji, 20, INK, false);
+                chip.setBackground(rounded(CHIP_BG, 16));
+                chip.setPadding(dp(12), dp(10), dp(12), dp(10));
+                row.addView(chip);
+                LinearLayout t = new LinearLayout(this);
+                t.setOrientation(LinearLayout.VERTICAL);
+                t.setPadding(dp(14), 0, 0, 0);
+                t.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+                TextView name = tv((starred.contains(String.valueOf(it.messageId)) ? "⭐ " : "")
+                        + it.name, 15, INK, true);
+                name.setMaxLines(2);
+                t.addView(name);
+                t.addView(tv(humanSize(it.size) + " • "
+                        + fmt.format(new Date(it.date * 1000L))
+                        + ("library".equals(screen) ? " • 📁 " + it.folderTitle : ""),
+                        12, MUTED, false));
+                row.addView(t);
+                row.addView(tv("⬇", 20, BLUE, true));
+                row.setOnClickListener(v -> download(it));
+                row.setOnLongClickListener(v -> { toggleStar(it); return true; });
+                root.addView(row);
+            }
+            if (shown == 0) {
+                LinearLayout empty = card(CARD_BG);
+                empty.setTag("item");
+                empty.addView(tv("কোনো file নেই।", 15, INK, true));
+                empty.addView(tv("Upload করে প্রথম file-টা রাখো।", 13, MUTED, false));
+                root.addView(empty);
             }
         });
     }
-
+    private void toggleStar(Item it) {
+        Set<String> s = new HashSet<>(store.prefs().getStringSet("starred", new HashSet<>()));
+        String key = String.valueOf(it.messageId);
+        if (s.contains(key)) { s.remove(key); toast("Star সরানো হয়েছে"); }
+        else { s.add(key); toast("⭐ Starred-এ যোগ হয়েছে"); }
+        store.prefs().edit().putStringSet("starred", s).apply();
+        renderItems("");
+    }
     private String humanSize(long s) {
         if (s < 1024) return s + " B";
         if (s < 1024 * 1024) return String.format(Locale.US, "%.1f KB", s / 1024.0);
@@ -549,14 +925,17 @@ public class MainActivity extends Activity {
                         new TdApi.FormattedText(name, new TdApi.TextEntity[0]));
                 send(new TdApi.SendMessage(currentFolder.chatId, null, null, null, null, content), r -> {
                     if (r instanceof TdApi.Error) setStatus("Upload error: " + ((TdApi.Error) r).message);
-                    else { toast("Upload শুরু হয়েছে ⬆️"); setStatus("Upload হচ্ছে… কিছুক্ষণ পর Refresh করো।"); }
+                    else {
+                        toast("Upload শুরু হয়েছে ⬆️");
+                        setStatus("Upload হচ্ছে… কিছুক্ষণ পর Refresh করো।");
+                        if ("home".equals(screen)) loadFolders();
+                    }
                 });
             } catch (Exception e) {
                 setStatus("Upload failed: " + e.getMessage());
             }
         }).start();
     }
-
     private String queryName(Uri uri) {
         try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
             if (c != null && c.moveToFirst()) {
@@ -566,37 +945,38 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
         return "file_" + System.currentTimeMillis();
     }
-
     private void download(Item it) {
         setStatus("Download হচ্ছে: " + it.name);
         downloading.add(it.fileId);
         send(new TdApi.DownloadFile(it.fileId, 1, 0, 0, false), r -> {
             if (r instanceof TdApi.File) {
                 TdApi.File f = (TdApi.File) r;
-                if (f.local != null && f.local.isDownloadingCompleted) saveToDownloads(it, f.local.path);
+                if (f.local != null && f.local.isDownloadingCompleted)
+                    saveToDownloads(it, f.local.path);
             } else if (r instanceof TdApi.Error) {
                 setStatus("Download error: " + ((TdApi.Error) r).message);
             }
         });
     }
-
     private void onFileUpdate(TdApi.File f) {
         if (f.local != null && f.local.isDownloadingCompleted && downloading.contains(f.id)) {
             downloading.remove(f.id);
-            for (Item it : items) {
+            for (Item it : items)
                 if (it.fileId == f.id) { saveToDownloads(it, f.local.path); return; }
-            }
+            for (Item it : allItems)
+                if (it.fileId == f.id) { saveToDownloads(it, f.local.path); return; }
         }
     }
-
     private void saveToDownloads(Item it, String path) {
         new Thread(() -> {
             try {
                 if (Build.VERSION.SDK_INT >= 29) {
                     ContentValues cv = new ContentValues();
                     cv.put(MediaStore.Downloads.DISPLAY_NAME, it.name);
-                    cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Nestnix");
-                    Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                    cv.put(MediaStore.Downloads.RELATIVE_PATH,
+                            Environment.DIRECTORY_DOWNLOADS + "/Nestnix");
+                    Uri uri = getContentResolver().insert(
+                            MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
                     try (InputStream in = new FileInputStream(path);
                          OutputStream out = getContentResolver().openOutputStream(uri)) {
                         byte[] buf = new byte[8192]; int n;
