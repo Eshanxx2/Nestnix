@@ -1804,10 +1804,18 @@ public class MainActivity extends Activity {
                 row.setTag("item");
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setGravity(Gravity.CENTER_VERTICAL);
+                if (gridView()) {
+                    // Cover fills the whole card edge-to-edge: no card
+                    // padding around the preview image.
+                    row.setPadding(0, 0, 0, dp(12));
+                    row.setClipToOutline(true);
+                }
                 row.addView(thumbView(it, gridView()));
                 LinearLayout t = new LinearLayout(this);
                 t.setOrientation(LinearLayout.VERTICAL);
-                t.setPadding(dp(14), 0, 0, 0);
+                t.setPadding(gridView() ? dp(14) : dp(14),
+                        gridView() ? dp(10) : 0,
+                        gridView() ? dp(14) : 0, 0);
                 t.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
                 String selKey = it.chatId + ":" + it.messageId;
                 TextView name = tv((selected.contains(selKey) ? "☑ " : "")
@@ -1825,8 +1833,9 @@ public class MainActivity extends Activity {
                         + ("library".equals(screen) ? " • 📁 " + it.folderTitle : ""),
                         12, isOffline ? GREEN : MUTED, false));
                 row.addView(t);
-                row.addView(tv("video".equals(it.kind) || "audio".equals(it.kind)
-                        ? "▶" : "›", 20, BLUE, true));
+                if (!gridView())
+                    row.addView(tv("video".equals(it.kind) || "audio".equals(it.kind)
+                            ? "▶" : "›", 20, BLUE, true));
                 row.setOnClickListener(v -> openItem(it, items));
                 row.setOnLongClickListener(v -> { itemMenu(it); return true; });
                 int cols = Math.max(2, Math.min(4,
@@ -2233,40 +2242,48 @@ public class MainActivity extends Activity {
                             .setNegativeButton(T("Cancel"), null).show()));
         root.addView(pillBtn("⬅  Back to Home", CARD_BG, INK, v -> showHome()));
     }
-    /** Preview thumbnail. Grid: fills the whole card width (big preview);
-     *  list: 76dp square. Uses the largest sensible TDLib photo size
-     *  (<=800px for photos) downloaded at high priority; the tiny
-     *  minithumbnail is never stretched over the big card — a shimmer
-     *  placeholder shows until the real thumbnail arrives. Decoded
-     *  bitmaps are memory-cached; TDLib caches the files themselves in
+    /** Preview thumbnail. Grid: the cover fills the WHOLE card
+     *  edge-to-edge (photo and video alike, center-crop, no letterbox,
+     *  no small centered box); list: 88dp square. Uses the largest
+     *  sensible TDLib thumbnail (<=800px photo size; the video/document
+     *  thumbnail file) at high priority. The minithumbnail is shown
+     *  stretched over the full card immediately as a blurred poster
+     *  until the real thumbnail lands and replaces it, so a video
+     *  cover is never a tiny image floating in an empty card.
+     *  Gradient + icon only when there is no thumbnail at all.
+     *  Decoded bitmaps are memory-cached; TDLib caches the files in
      *  its app-private dir (never the gallery). */
     private View thumbView(Item it, boolean big) {
         int cols = Math.max(2, Math.min(4, store.prefs().getInt("columns", 2)));
         FrameLayout box = new FrameLayout(this);
         LinearLayout.LayoutParams bp = big
-                ? new LinearLayout.LayoutParams(-1, dp(cols <= 2 ? 168 : 118))
-                : new LinearLayout.LayoutParams(dp(76), dp(76));
-        if (big) bp.setMargins(0, 0, 0, dp(10));
+                ? new LinearLayout.LayoutParams(-1,
+                        dp(cols <= 2 ? 210 : cols == 3 ? 150 : 118))
+                : new LinearLayout.LayoutParams(dp(88), dp(88));
         box.setLayoutParams(bp);
-        box.setBackground(rounded(CHIP_BG, 16));
+        GradientDrawable grad = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                new int[]{BLUE, Color.parseColor("#7C3AED")});
+        grad.setCornerRadius(dp(big ? 28 : 16));
+        box.setBackground(grad);
         box.setClipToOutline(true);
         ImageView iv = new ImageView(this);
         iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
         iv.setLayoutParams(new FrameLayout.LayoutParams(-1, -1));
         box.addView(iv);
-        // Placeholder (shimmer tone + emoji) until real thumb lands.
-        TextView ph = tv(it.emoji, big ? 40 : 26, MUTED, false);
+        // Placeholder (gradient + emoji) only until a poster lands.
+        TextView ph = tv(it.emoji, big ? 44 : 26, Color.WHITE, false);
         ph.setGravity(Gravity.CENTER);
         ph.setLayoutParams(new FrameLayout.LayoutParams(-1, -1));
         ph.setTag("ph");
         box.addView(ph);
         if ("video".equals(it.kind)) {
-            TextView play = tv("▶", 15, Color.WHITE, true);
+            TextView play = tv("▶", big ? 20 : 15, Color.WHITE, true);
             play.setGravity(Gravity.CENTER);
-            play.setBackground(rounded(Color.argb(150, 0, 0, 0), 999));
-            FrameLayout.LayoutParams pp = new FrameLayout.LayoutParams(dp(34), dp(34));
-            pp.gravity = Gravity.BOTTOM | Gravity.START;
-            pp.setMargins(dp(8), 0, 0, dp(8));
+            play.setBackground(rounded(Color.argb(160, 0, 0, 0), 999));
+            FrameLayout.LayoutParams pp = new FrameLayout.LayoutParams(
+                    dp(big ? 48 : 34), dp(big ? 48 : 34));
+            pp.gravity = Gravity.CENTER;
             play.setLayoutParams(pp);
             box.addView(play);
             if (it.duration > 0) {
@@ -2284,11 +2301,18 @@ public class MainActivity extends Activity {
         }
         Bitmap cached = thumbCache.get(it.thumbFileId);
         if (cached != null) { iv.setImageBitmap(cached); ph.setVisibility(View.GONE); }
-        else if (it.thumbFileId != 0) loadThumb(it, iv, ph);
-        else if (it.miniThumb != null && !big) {
-            Bitmap mini = BitmapFactory.decodeByteArray(
-                    it.miniThumb, 0, it.miniThumb.length);
-            if (mini != null) { iv.setImageBitmap(mini); ph.setVisibility(View.GONE); }
+        else {
+            // Full-card blurred poster from the minithumbnail right away
+            // (center-crop fills the card); real thumbnail replaces it.
+            if (it.miniThumb != null) {
+                Bitmap mini = BitmapFactory.decodeByteArray(
+                        it.miniThumb, 0, it.miniThumb.length);
+                if (mini != null) {
+                    iv.setImageBitmap(mini);
+                    ph.setVisibility(View.GONE);
+                }
+            }
+            if (it.thumbFileId != 0) loadThumb(it, iv, ph);
         }
         return box;
     }
