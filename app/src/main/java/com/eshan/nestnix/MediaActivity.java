@@ -75,6 +75,28 @@ public class MediaActivity extends Activity {
     /** Playlist handed over from MainActivity (photo swipe). */
     public static List<Entry> playlist = new ArrayList<>();
     public static int startIndex = 0;
+    public static boolean slideshow = false;
+    private long lastBytes = 0;
+    private long lastBytesAt = 0;
+    private double speedBps = 0;
+    private String resumeKey() {
+        return "resume_" + (cur == null ? "" : cur.name + "_" + cur.size);
+    }
+    private void saveResume() {
+        try {
+            if (player != null && playerPrepared && cur != null
+                    && ("video".equals(cur.kind) || "audio".equals(cur.kind))) {
+                int pos = player.getCurrentPosition();
+                int dur = player.getDuration();
+                if (dur > 0 && pos > 3000 && pos < dur - 5000)
+                    getSharedPreferences("nestnix_secure", MODE_PRIVATE).edit()
+                            .putInt(resumeKey(), pos).apply();
+                else if (dur > 0 && pos >= dur - 5000)
+                    getSharedPreferences("nestnix_secure", MODE_PRIVATE).edit()
+                            .remove(resumeKey()).apply();
+            }
+        } catch (Exception ignored) {}
+    }
 
     private static final int BG = Color.parseColor("#0B0F16");
     private static final int FG = Color.WHITE;
@@ -204,9 +226,15 @@ public class MediaActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
+        TextView prevBtn = btn("⏮", 22);
+        prevBtn.setOnClickListener(v -> step(-1));
+        row.addView(prevBtn);
         playBtn = btn("▶", 26);
         playBtn.setOnClickListener(v -> togglePlay());
         row.addView(playBtn);
+        TextView nextBtn = btn("⏭", 22);
+        nextBtn.setOnClickListener(v -> step(1));
+        row.addView(nextBtn);
         timeView = new TextView(this);
         timeView.setTextColor(FG);
         timeView.setTextSize(14);
@@ -226,6 +254,16 @@ public class MediaActivity extends Activity {
         return c;
     }
 
+    private void step(int dir) {
+        int next = index + dir;
+        if (next < 0 || next >= playlist.size()) {
+            Toast.makeText(this, dir > 0 ? "শেষ file" : "প্রথম file",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        saveResume();
+        show(next);
+    }
     private void toggleRotate() {
         landscape = !landscape;
         setRequestedOrientation(landscape
@@ -347,7 +385,14 @@ public class MediaActivity extends Activity {
     private void onFileProgress(TdApi.File f) {
         if (f.local == null) return;
         if (f.local.path != null && !f.local.path.isEmpty()) localPath = f.local.path;
+        long prevBytes = downloadedBytes;
         downloadedBytes = Math.max(downloadedBytes, f.local.downloadedPrefixSize);
+        long now = System.currentTimeMillis();
+        if (lastBytesAt > 0 && now > lastBytesAt && downloadedBytes > lastBytes) {
+            double inst = (downloadedBytes - lastBytes) * 1000.0 / (now - lastBytesAt);
+            speedBps = speedBps == 0 ? inst : speedBps * 0.6 + inst * 0.4;
+        }
+        if (downloadedBytes != lastBytes) { lastBytes = downloadedBytes; lastBytesAt = now; }
         if (f.local.isDownloadingCompleted) {
             downloadComplete = true;
             downloadedBytes = cur.size > 0 ? cur.size : downloadedBytes;
@@ -366,8 +411,14 @@ public class MediaActivity extends Activity {
         if (cur.size > 0)
             seekBar.setSecondaryProgress((int) Math.min(1000, downloadedBytes * 1000 / cur.size));
         if (!downloadComplete && ("video".equals(cur.kind) || "audio".equals(cur.kind))
-                && cur.size > 0 && playerPrepared)
-            setStatus("Streaming… buffered " + (downloadedBytes * 100 / cur.size) + "%");
+                && cur.size > 0 && playerPrepared) {
+            String eta = speedBps > 1024
+                    ? " • " + String.format(Locale.US, "%.1f MB/s", speedBps / 1048576.0)
+                      + " • বাকি ~" + Math.max(1,
+                            (cur.size - downloadedBytes) / (long) speedBps) + "s"
+                    : "";
+            setStatus("Streaming… buffered " + (downloadedBytes * 100 / cur.size) + "%" + eta);
+        }
         if (downloadComplete && playerPrepared) setStatus("");
     }
 
@@ -415,6 +466,12 @@ public class MediaActivity extends Activity {
                 setStatus(playlist.size() > 1
                         ? (index + 1) + " / " + playlist.size() + " • swipe = পরের ছবি • pinch = zoom"
                         : "Pinch করে zoom করো");
+                if (slideshow) {
+                    handler.postDelayed(() -> {
+                        if (slideshow && index + 1 < playlist.size()) show(index + 1);
+                        else slideshow = false;
+                    }, 3500);
+                }
             });
         }).start();
     }
@@ -541,6 +598,12 @@ public class MediaActivity extends Activity {
             player.setOnPreparedListener(mp -> {
                 playerPrepared = true;
                 applySpeed();
+                int resume = getSharedPreferences("nestnix_secure", MODE_PRIVATE)
+                        .getInt(resumeKey(), 0);
+                if (resume > 3000 && mp.getDuration() > resume + 5000) {
+                    mp.seekTo(resume);
+                    setStatus("⏩ আগের জায়গা থেকে চলছে (" + fmtTime(resume) + ")");
+                }
                 if (!userPaused) mp.start();
                 playBtn.setText(mp.isPlaying() ? "⏸" : "▶");
                 updateBufferUi();
@@ -551,6 +614,9 @@ public class MediaActivity extends Activity {
                 playBtn.setText("▶");
                 seekBar.setProgress(1000);
                 cancelAudioNotification();
+                getSharedPreferences("nestnix_secure", MODE_PRIVATE).edit()
+                        .remove(resumeKey()).apply();
+                if (index + 1 < playlist.size()) step(1);
             });
             player.setOnErrorListener((mp, what, extra) -> {
                 if (!downloadComplete) {
@@ -564,7 +630,7 @@ public class MediaActivity extends Activity {
                     setStatus("Buffering আরও হচ্ছে…");
                     maybeStartPlayer();
                 } else {
-                    setStatus("এই format-টা ফোনে play করা যাচ্ছে না (codec support নেই)");
+                    setStatus("⚠️ এই format/codec ফোনে play হয় না (.ts/.mkv-এর কিছু codec)। Offline করে অন্য player-এ চালাতে পারো।");
                     playBtn.setText("▶");
                 }
                 return true;
@@ -588,6 +654,7 @@ public class MediaActivity extends Activity {
                         timeView.setText(fmtTime(pos) + " / " + fmtTime(dur));
                     }
                     playBtn.setText(player.isPlaying() ? "⏸" : "▶");
+                    saveResume();
                 } catch (Exception ignored) {}
                 handler.postDelayed(this, 500);
             }
@@ -687,6 +754,7 @@ public class MediaActivity extends Activity {
 
     @Override protected void onPause() {
         super.onPause();
+        saveResume();
         // Video pauses with the screen; audio keeps playing in background.
         if ("video".equals(cur.kind) && player != null && playerPrepared
                 && player.isPlaying()) {
@@ -696,6 +764,8 @@ public class MediaActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        saveResume();
+        slideshow = false;
         TdClient.removeListener(tdListener);
         releasePlayer();
         closePdf();

@@ -113,7 +113,8 @@ public final class AutoBackup {
     private static Set<String> doneSet(Context ctx) {
         return new HashSet<>(prefs(ctx).getStringSet("done", new HashSet<>()));
     }
-    private static void markDone(Context ctx, String key) {
+    public static Set<String> doneKeys(Context ctx) { return doneSet(ctx); }
+    private static synchronized void markDone(Context ctx, String key) {
         Set<String> done = doneSet(ctx);
         done.add(key);
         prefs(ctx).edit().putStringSet("done", done)
@@ -720,50 +721,64 @@ public final class AutoBackup {
             }
 
             TdClient.addListener(tracker);
-            int doneThisRun = 0;
-            int failed = 0;
+            java.util.concurrent.atomic.AtomicInteger doneCounter =
+                    new java.util.concurrent.atomic.AtomicInteger();
+            java.util.concurrent.atomic.AtomicInteger failedCounter =
+                    new java.util.concurrent.atomic.AtomicInteger();
+            java.util.concurrent.atomic.AtomicBoolean wifiLost =
+                    new java.util.concurrent.atomic.AtomicBoolean();
+            final int pendingTotalF = pendingTotal;
+            int parallel = Math.max(1, Math.min(4,
+                    prefs(app).getInt("parallel", 3)));
+            java.util.concurrent.ExecutorService pool =
+                    java.util.concurrent.Executors.newFixedThreadPool(parallel);
+            java.util.List<java.util.concurrent.Future<?>> futures = new ArrayList<>();
             for (Map.Entry<String, List<Item>> entry : bySource.entrySet()) {
                 if (cancelRequested) break;
                 String source = entry.getKey();
                 List<Item> items = entry.getValue();
                 long chatId = ensureBackupFolder(app, source, items.get(0).folderTitle);
-                if (chatId == 0) { failed += items.size(); continue; }
+                if (chatId == 0) { failedCounter.addAndGet(items.size()); continue; }
                 for (Item it : items) {
-                    if (cancelRequested) break;
-                    if (wifiOnly(app) && !onWifi(app)) {
-                        setError(app, "Wi-Fi চলে গেছে — Wi-Fi এলে আবার চলবে");
-                        scheduleOneOff(app);
-                        setPending(app, pendingTotal - doneThisRun);
-                        return false;
-                    }
-                    liveStatus = "⬆️ Backup হচ্ছে " + (doneThisRun + 1) + "/"
-                            + pendingTotal + " — " + it.name;
-                    if (progress != null)
-                        progress.onProgress(doneThisRun, pendingTotal, it.name);
-                    String error = "unknown";
-                    for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-                        error = uploadOnce(app, it, chatId, tracker);
-                        if (error.isEmpty()) break;
-                        if ("cancelled".equals(error) || "wifi-lost".equals(error)) break;
-                        if (attempt < MAX_ATTEMPTS
-                                && !sleepCancellable(attempt * 10_000L)) break;
-                    }
-                    if (error.isEmpty()) {
-                        markDone(app, it.key); // only after send succeeded
-                        doneThisRun++;
-                        setPending(app, pendingTotal - doneThisRun);
-                    } else if ("cancelled".equals(error)) {
-                        break;
-                    } else if ("wifi-lost".equals(error)) {
-                        setError(app, "Wi-Fi চলে গেছে — Wi-Fi এলে আবার চলবে");
-                        scheduleOneOff(app);
-                        setPending(app, pendingTotal - doneThisRun);
-                        return false;
-                    } else {
-                        failed++;
-                        setError(app, it.name + ": " + error);
-                    }
+                    futures.add(pool.submit(() -> {
+                        if (cancelRequested || wifiLost.get()) return;
+                        if (wifiOnly(app) && !onWifi(app)) { wifiLost.set(true); return; }
+                        liveStatus = "⬆️ Backup (" + parallel + " parallel) "
+                                + doneCounter.get() + "/" + pendingTotalF
+                                + " — " + it.name;
+                        if (progress != null)
+                            progress.onProgress(doneCounter.get(), pendingTotalF, it.name);
+                        String error = "unknown";
+                        for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+                            error = uploadOnce(app, it, chatId, tracker);
+                            if (error.isEmpty()) break;
+                            if ("cancelled".equals(error)) break;
+                            if ("wifi-lost".equals(error)) { wifiLost.set(true); break; }
+                            if (attempt < MAX_ATTEMPTS
+                                    && !sleepCancellable(attempt * 10_000L)) break;
+                        }
+                        if (error.isEmpty()) {
+                            markDone(app, it.key);
+                            setPending(app, pendingTotalF - doneCounter.incrementAndGet());
+                        } else if (!"cancelled".equals(error)
+                                && !"wifi-lost".equals(error)) {
+                            failedCounter.incrementAndGet();
+                            setError(app, it.name + ": " + error);
+                        }
+                    }));
                 }
+            }
+            pool.shutdown();
+            for (java.util.concurrent.Future<?> f : futures) {
+                try { f.get(); } catch (Exception ignored) {}
+            }
+            int doneThisRun = doneCounter.get();
+            int failed = failedCounter.get();
+            if (wifiLost.get()) {
+                setError(app, "Wi-Fi চলে গেছে — Wi-Fi এলে আবার চলবে");
+                scheduleOneOff(app);
+                setPending(app, pendingTotal - doneThisRun);
+                return false;
             }
             setPending(app, pendingTotal - doneThisRun);
             if (cancelRequested) {

@@ -3,7 +3,10 @@ package com.eshan.nestnix;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ContentValues;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
@@ -65,6 +68,16 @@ public class MainActivity extends Activity {
     private static final int PICK_TREE = 43;
     private static final int REQ_MEDIA = 44;
     private static final int REQ_NOTIFICATION = 45;
+    private static final int REQ_CAMERA = 46;
+    private static final int EDIT_PHOTO = 47;
+    private long myId = 0;
+    private String myPhone = "";
+    private final Set<String> selected = new HashSet<>();
+    private String dateFilter = "all";
+    private final List<Uri> pendingShare = new ArrayList<>();
+    private String L(String bn, String en) {
+        return "en".equals(pref("lang", "bn")) ? en : bn;
+    }
 
     // Premium palette (Light/Dark + accent, set from prefs in applyTheme)
     private static int INK = Color.parseColor("#101828");
@@ -125,6 +138,7 @@ public class MainActivity extends Activity {
     private boolean statsLoaded = false;
     private final Set<Integer> downloading = new HashSet<>(); // export-to-Downloads
     private final java.util.Map<Integer, Item> offlineDownloading = new java.util.HashMap<>();
+    private final java.util.Map<Integer, long[]> speedTrack = new java.util.HashMap<>();
     private final java.util.Map<Integer, ImageView> thumbWaiters = new java.util.HashMap<>();
     private final java.util.Map<Integer, Bitmap> thumbCache = new java.util.HashMap<>();
 
@@ -145,6 +159,20 @@ public class MainActivity extends Activity {
         navBar.setVisibility(View.GONE);
         outer.addView(navBar);
         setContentView(outer);
+        captureShareIntent(getIntent());
+        // Pull-to-refresh: pull down at the very top.
+        final float[] pullY = {0};
+        scrollView.setOnTouchListener((v, e) -> {
+            if (e.getAction() == android.view.MotionEvent.ACTION_DOWN)
+                pullY[0] = e.getY();
+            else if (e.getAction() == android.view.MotionEvent.ACTION_UP
+                    && scrollView.getScrollY() == 0
+                    && e.getY() - pullY[0] > dp(110) && ready) {
+                toast(L("🔄 Refresh হচ্ছে…", "🔄 Refreshing…"));
+                loadFolders();
+            }
+            return false;
+        });
         checkRemoteSwitch();
     }
 
@@ -185,11 +213,10 @@ public class MainActivity extends Activity {
     private void fillNavBar(LinearLayout bar) {
         bar.setBackgroundColor(darkTheme ? Color.parseColor("#0E1626") : Color.WHITE);
         bar.setElevation(dp(10));
-        bar.addView(navItem("🏠", "Home", v -> { if (ready) showHome(); }));
-        bar.addView(navItem("📚", "Library", v -> { if (ready) showLibrary("media", "🖼️ Photos & videos", ""); }));
-        bar.addView(navItem("⬆", "Upload", v -> { if (ready) uploadFromHome(); }));
-        bar.addView(navItem("⬇", "Offline", v -> { if (ready) showOffline(); }));
-        bar.addView(navItem("⚙️", "Settings", v -> { if (ready) renderSettings(); }));
+        bar.addView(navItem("🏠", L("Home", "Home"), v -> { if (ready) showHome(); }));
+        bar.addView(navItem("📁", "Folder", v -> { if (ready) showFolderTab(); }));
+        bar.addView(navItem("🖼️", "Photos", v -> { if (ready) showPhotos(); }));
+        bar.addView(navItem("👤", "Account", v -> { if (ready) renderSettings(); }));
     }
     private TextView navItem(String emoji, String label, View.OnClickListener l) {
         TextView t = tv(emoji + "\n" + label, 12, MUTED, true);
@@ -457,6 +484,45 @@ public class MainActivity extends Activity {
             if (r instanceof TdApi.AuthorizationState) onAuth((TdApi.AuthorizationState) r);
         });
     }
+    @Override protected void onResume() {
+        super.onResume();
+        if (LockActivity.lockOn(this) && !LockActivity.unlockedThisProcess)
+            startActivity(new Intent(this, LockActivity.class));
+    }
+    @Override protected void onNewIntent(Intent i) {
+        super.onNewIntent(i);
+        captureShareIntent(i);
+        if (ready && !pendingShare.isEmpty()) offerShareUpload();
+    }
+    private void captureShareIntent(Intent i) {
+        if (i == null) return;
+        try {
+            if (Intent.ACTION_SEND.equals(i.getAction())) {
+                Uri u = i.getParcelableExtra(Intent.EXTRA_STREAM);
+                if (u != null) pendingShare.add(u);
+            } else if (Intent.ACTION_SEND_MULTIPLE.equals(i.getAction())) {
+                ArrayList<Uri> us = i.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+                if (us != null) pendingShare.addAll(us);
+            }
+        } catch (Exception ignored) {}
+    }
+    private void offerShareUpload() {
+        List<Folder> visible = visibleFolders();
+        if (visible.isEmpty() || pendingShare.isEmpty()) return;
+        String[] names = new String[visible.size()];
+        for (int i = 0; i < visible.size(); i++) names[i] = visible.get(i).title;
+        new AlertDialog.Builder(this)
+                .setTitle(L("Share করা " + pendingShare.size() + " file কোন folder-এ রাখবে?",
+                        "Save " + pendingShare.size() + " shared file(s) to which folder?"))
+                .setItems(names, (d, w) -> {
+                    Folder target = visible.get(w);
+                    List<Uri> uris = new ArrayList<>(pendingShare);
+                    pendingShare.clear();
+                    for (Uri u : uris) uploadUri(target, u);
+                })
+                .setNegativeButton("Cancel", (d, w) -> pendingShare.clear())
+                .show();
+    }
     @Override protected void onDestroy() {
         TdClient.removeListener(tdListener);
         super.onDestroy();
@@ -486,6 +552,9 @@ public class MainActivity extends Activity {
                     if (r instanceof TdApi.User) {
                         TdApi.User u = (TdApi.User) r;
                         myName = u.firstName == null ? "" : u.firstName;
+                        myId = u.id;
+                        myPhone = u.phoneNumber == null ? "" : u.phoneNumber;
+                        if (!pendingShare.isEmpty()) offerShareUpload();
                         if ("home".equals(screen)) renderHome();
                     }
                 });
@@ -539,7 +608,7 @@ public class MainActivity extends Activity {
         gear.setOnClickListener(v -> renderSettings());
         topRow.addView(gear);
         root.addView(topRow);
-        root.addView(heading("তোমার পুরো cloud\n", "এক নজরে", GREEN));
+        root.addView(heading(L("Hello, ","Hello, ") + (myName.isEmpty()?"Nestnix":myName) + "\n", L("তোমার Telegram drive","Your Telegram drive"), GREEN));
         TextView sub = tv("Search, upload আর যেকোনো file খোলো সেকেন্ডেই।", 14, MUTED, false);
         root.addView(sub);
         root.addView(statusView());
@@ -585,6 +654,23 @@ public class MainActivity extends Activity {
         dark.addView(btnRow);
         greet.addView(dark);
         root.addView(greet);
+        // Photos / Videos / Other breakdown
+        {
+            long ph=0, vi=0, ot=0;
+            for (Item i : allItems) {
+                if ("photo".equals(i.kind)) ph += i.size;
+                else if ("video".equals(i.kind)) vi += i.size;
+                else ot += i.size;
+            }
+            LinearLayout br = new LinearLayout(this);
+            br.setOrientation(LinearLayout.HORIZONTAL);
+            br.addView(breakCard("🖼️ Photos", ph, GREEN, v -> showPhotos()));
+            br.addView(breakCard("🎬 Videos", vi, PURPLE,
+                    v -> showLibrary("video", "🎬 Videos", "")));
+            br.addView(breakCard("📄 Other", ot, ORANGE,
+                    v -> showLibrary("doc", "📄 Documents", "")));
+            root.addView(br);
+        }
 
         // Folders grid
         LinearLayout fh = new LinearLayout(this);
@@ -625,7 +711,7 @@ public class MainActivity extends Activity {
                 row.setGravity(Gravity.CENTER_VERTICAL);
                 TextView icon = tv("📁", 22, Color.WHITE, true);
                 icon.setGravity(Gravity.CENTER);
-                icon.setBackground(rounded(FOLDER_COLORS[i % FOLDER_COLORS.length], 14));
+                icon.setBackground(rounded(folderColor(f, i), 14));
                 icon.setPadding(dp(12), dp(9), dp(12), dp(9));
                 row.addView(icon);
                 LinearLayout t = new LinearLayout(this);
@@ -637,7 +723,8 @@ public class MainActivity extends Activity {
                         + (f.size > 0 ? " • " + humanSize(f.size) : ""), 12, MUTED, false));
                 row.addView(t);
                 row.addView(tv("›", 24, MUTED, true));
-                row.setOnClickListener(v -> openFolder(f));
+                row.setOnClickListener(v -> openFolderGated(f));
+                row.setOnLongClickListener(v -> { folderMenu(f); return true; });
                 root.addView(row);
             }
         }
@@ -724,9 +811,9 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, -2, 1);
         p.setMargins(idx % 2 == 0 ? 0 : dp(6), dp(6), idx % 2 == 0 ? dp(6) : 0, dp(6));
         c.setLayoutParams(p);
-        TextView icon = tv("📁", 30, Color.WHITE, true);
+        TextView icon = tv(folderEmoji(f), 30, Color.WHITE, true);
         icon.setGravity(Gravity.CENTER);
-        icon.setBackground(rounded(FOLDER_COLORS[idx % FOLDER_COLORS.length], 16));
+        icon.setBackground(rounded(folderColor(f, idx), 16));
         icon.setPadding(dp(6), dp(10), dp(6), dp(10));
         LinearLayout.LayoutParams ip = new LinearLayout.LayoutParams(dp(64), -2);
         icon.setLayoutParams(ip);
@@ -736,8 +823,30 @@ public class MainActivity extends Activity {
         name.setLayoutParams(lp(-1, -2, 10, 0));
         c.addView(name);
         c.addView(tv(f.count < 0 ? "লোড হচ্ছে…" : f.count + " files", 12, MUTED, false));
-        c.setOnClickListener(v -> openFolder(f));
+        c.setOnClickListener(v -> openFolderGated(f));
+        c.setOnLongClickListener(v -> { folderMenu(f); return true; });
         return c;
+    }
+    private int folderColor(Folder f, int idx) {
+        int c = store.prefs().getInt("foldercolor_" + f.chatId, 0);
+        return c != 0 ? c : FOLDER_COLORS[Math.abs(idx) % FOLDER_COLORS.length];
+    }
+    private String folderEmoji(Folder f) {
+        if (f.chatId == savedMessagesId()) return "🔖";
+        if (store.prefs().getString("folderpin_" + f.chatId, null) != null) return "🔐";
+        return "📁";
+    }
+    private long savedMessagesId() { return store.prefs().getLong("saved_chat_id", -1); }
+    private TextView breakCard(String label, long size, int color, View.OnClickListener l) {
+        TextView t = tv(label + "\n" + (statsLoaded ? humanSize(size) : "—"), 14, INK, true);
+        t.setBackground(rounded(CARD_BG, 20));
+        t.setPadding(dp(14), dp(14), dp(8), dp(14));
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, -2, 1);
+        lp2.setMargins(dp(4), dp(6), dp(4), dp(6));
+        t.setLayoutParams(lp2);
+        t.setElevation(dp(2));
+        t.setOnClickListener(l);
+        return t;
     }
     private LinearLayout libraryRow(String emoji, String title, String sub,
                                     View.OnClickListener l) {
@@ -966,8 +1075,13 @@ public class MainActivity extends Activity {
         screen = "settings";
         showNav(true);
         root.removeAllViews();
-        root.addView(badge("⚙️  Settings"));
-        root.addView(heading("তোমার মতো করে\n", "সাজাও", BLUE));
+        root.addView(badge("👤  Account"));
+        root.addView(heading("Account\n", L("তোমার মতো করে সাজাও", "Make it yours"), BLUE));
+        LinearLayout profile = card(CARD_BG);
+        profile.addView(tv(myName.isEmpty() ? "Nestnix" : myName, 20, INK, true));
+        profile.addView(tv(myPhone.isEmpty() ? "" : "+" + myPhone.replace("+", ""),
+                14, MUTED, false));
+        root.addView(profile);
         root.addView(statusView());
         LinearLayout c = card(CARD_BG);
         c.addView(optionRow("🌙 Theme", darkTheme ? "Dark" : "Light", v ->
@@ -1009,11 +1123,40 @@ public class MainActivity extends Activity {
                 "name".equals(sort) ? "Name" : "size".equals(sort) ? "Size" : "Date", v ->
                 chooseOption("Sort by", new String[]{"🕒 Date (new first)", "🔤 Name", "📦 Size (big first)"},
                         new String[]{"date", "name", "size"}, "sort", this::renderSettings)));
+        c.addView(divider());
+        c.addView(optionRow("🌐 Language / ভাষা",
+                "en".equals(pref("lang", "bn")) ? "English" : "বাংলা", v ->
+                chooseOption("Language", new String[]{"বাংলা", "English"},
+                        new String[]{"bn", "en"}, "lang", () -> {
+                            applyTheme(); renderSettings();
+                        })));
+        c.addView(divider());
+        c.addView(optionRow("⚡ Parallel transfers",
+                String.valueOf(store.prefs().getInt("parallel", 3)) + " at once", v ->
+                new AlertDialog.Builder(this).setTitle("⚡ Parallel transfers")
+                        .setMessage("একসাথে কয়টা file upload/download হবে। "
+                                + "বেশি দিলে মোট speed বাড়তে পারে, তবে Telegram "
+                                + "server-এর limit-এর বেশি হবে না।")
+                        .setItems(new String[]{"1", "2", "3", "4"}, (d, w) -> {
+                            store.prefs().edit().putInt("parallel", w + 1).apply();
+                            AutoBackup.prefs(this).edit().putInt("parallel", w + 1).apply();
+                            renderSettings();
+                        }).show()));
+        c.addView(divider());
+        c.addView(optionRow("🖼️ Gallery columns",
+                String.valueOf(store.prefs().getInt("columns", 2)), v ->
+                new AlertDialog.Builder(this).setTitle("Gallery columns")
+                        .setItems(new String[]{"2", "3", "4"}, (d, w) -> {
+                            store.prefs().edit().putInt("columns", w + 2).apply();
+                            renderSettings();
+                        }).show()));
         root.addView(c);
         root.addView(autoBackupCard());
+        root.addView(appLockCard());
+        root.addView(storageAnalysisCard());
         startSettingsPoller();
         LinearLayout about = card(CARD_BG);
-        about.addView(tv("🪺 Nestnix 1.6.0", 17, INK, true));
+        about.addView(tv("🪺 Nestnix 1.7.0", 17, INK, true));
         about.addView(tv("তোমার নিজের Telegram cloud — প্রতিটা folder তোমার private channel।"
                 + " Vault PIN শুধু app-এর ভেতরটা lock করে।", 13, MUTED, false));
         root.addView(about);
@@ -1270,6 +1413,17 @@ public class MainActivity extends Activity {
                 send(new TdApi.GetChat(id), cr -> {
                     if (cr instanceof TdApi.Chat) {
                         TdApi.Chat c = (TdApi.Chat) cr;
+                        // Saved Messages as a folder
+                        if (c.type instanceof TdApi.ChatTypePrivate
+                                && myId != 0
+                                && ((TdApi.ChatTypePrivate) c.type).userId == myId) {
+                            Folder f = new Folder(); f.chatId = c.id;
+                            f.title = "🔖 Saved Messages";
+                            store.prefs().edit().putLong("saved_chat_id", c.id).apply();
+                            found.add(f);
+                            if (--pending[0] == 0) onFoldersLoaded(found);
+                            return;
+                        }
                         if (c.type instanceof TdApi.ChatTypeSupergroup
                                 && ((TdApi.ChatTypeSupergroup) c.type).isChannel) {
                             if (saved.contains(String.valueOf(c.id))) {
@@ -1279,14 +1433,30 @@ public class MainActivity extends Activity {
                                 return;
                             }
                             long sgId = ((TdApi.ChatTypeSupergroup) c.type).supergroupId;
-                            send(new TdApi.GetSupergroupFullInfo(sgId), fr -> {
-                                if (fr instanceof TdApi.SupergroupFullInfo
-                                        && ((TdApi.SupergroupFullInfo) fr).description != null
-                                        && ((TdApi.SupergroupFullInfo) fr).description.contains(MARKER)) {
-                                    Folder f = new Folder(); f.chatId = c.id; f.title = c.title;
+                            // Nestnix folders (marker) + every channel the
+                            // user owns or administers (linked folders).
+                            send(new TdApi.GetSupergroup(sgId), sr -> {
+                                boolean mine = sr instanceof TdApi.Supergroup
+                                        && (((TdApi.Supergroup) sr).status
+                                                instanceof TdApi.ChatMemberStatusCreator
+                                            || ((TdApi.Supergroup) sr).status
+                                                instanceof TdApi.ChatMemberStatusAdministrator);
+                                if (mine) {
+                                    Folder f = new Folder(); f.chatId = c.id;
+                                    f.title = "🔗 " + c.title;
                                     found.add(f);
+                                    if (--pending[0] == 0) onFoldersLoaded(found);
+                                    return;
                                 }
-                                if (--pending[0] == 0) onFoldersLoaded(found);
+                                send(new TdApi.GetSupergroupFullInfo(sgId), fr -> {
+                                    if (fr instanceof TdApi.SupergroupFullInfo
+                                            && ((TdApi.SupergroupFullInfo) fr).description != null
+                                            && ((TdApi.SupergroupFullInfo) fr).description.contains(MARKER)) {
+                                        Folder f = new Folder(); f.chatId = c.id; f.title = c.title;
+                                        found.add(f);
+                                    }
+                                    if (--pending[0] == 0) onFoldersLoaded(found);
+                                });
                             });
                             return;
                         }
@@ -1442,6 +1612,21 @@ public class MainActivity extends Activity {
                 it.miniThumb = a.albumCoverMinithumbnail.data;
         } else return null;
         if (it.name == null || it.name.isEmpty()) it.name = "file_" + m.id;
+        // .ts/.mkv/.avi etc. open in the player (codec permitting)
+        String lower = it.name.toLowerCase(Locale.ROOT);
+        if ("doc".equals(it.kind)) {
+            if (lower.matches(".*\\.(ts|mkv|avi|mov|webm|m4v|3gp|flv|wmv|mpg|mpeg)$")) {
+                it.kind = "video"; it.emoji = "🎬";
+                if (it.mime == null) it.mime = "video/*";
+            } else if (lower.matches(".*\\.(mp3|m4a|ogg|opus|flac|wav|aac)$")) {
+                it.kind = "audio"; it.emoji = "🎵";
+            } else if (lower.matches(".*\\.(jpg|jpeg|png|gif|webp|bmp|heic)$")) {
+                it.kind = "photo"; it.emoji = "🖼️";
+            }
+        }
+        String renamed = store.prefs().getString(
+                "rename_" + it.chatId + "_" + it.messageId, null);
+        if (renamed != null && !renamed.isEmpty()) it.name = renamed;
         return it;
     }
     private void renderItems(String query) {
@@ -1454,8 +1639,19 @@ public class MainActivity extends Activity {
             Set<String> starred = store.prefs().getStringSet("starred", new HashSet<>());
             int shown = 0;
             LinearLayout gridRow = null;
+            Set<String> binned = store.prefs().getStringSet("recycle", new HashSet<>());
+            long nowSec = System.currentTimeMillis() / 1000;
             for (Item it : items) {
-                if (!q.isEmpty() && !it.name.toLowerCase(Locale.ROOT).contains(q)) continue;
+                if (!"recycle".equals(screen)
+                        && binned.contains(it.chatId + ":" + it.messageId)) continue;
+                if ("today".equals(dateFilter) && nowSec - it.date > 86400) continue;
+                if ("week".equals(dateFilter) && nowSec - it.date > 7 * 86400) continue;
+                if ("month".equals(dateFilter) && nowSec - it.date > 30L * 86400) continue;
+                if ("year".equals(dateFilter) && nowSec - it.date > 365L * 86400) continue;
+                String tags = store.prefs().getString(
+                        "tags_" + it.chatId + "_" + it.messageId, "");
+                if (!q.isEmpty() && !it.name.toLowerCase(Locale.ROOT).contains(q)
+                        && !tags.toLowerCase(Locale.ROOT).contains(q)) continue;
                 shown++;
                 LinearLayout row = card(CARD_BG);
                 row.setTag("item");
@@ -1466,7 +1662,9 @@ public class MainActivity extends Activity {
                 t.setOrientation(LinearLayout.VERTICAL);
                 t.setPadding(dp(14), 0, 0, 0);
                 t.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
-                TextView name = tv((starred.contains(String.valueOf(it.messageId)) ? "⭐ " : "")
+                String selKey = it.chatId + ":" + it.messageId;
+                TextView name = tv((selected.contains(selKey) ? "☑ " : "")
+                        + (starred.contains(String.valueOf(it.messageId)) ? "⭐ " : "")
                         + it.name, 15, INK, true);
                 name.setMaxLines(2);
                 t.addView(name);
@@ -1484,14 +1682,17 @@ public class MainActivity extends Activity {
                         ? "▶" : "›", 20, BLUE, true));
                 row.setOnClickListener(v -> openItem(it, items));
                 row.setOnLongClickListener(v -> { itemMenu(it); return true; });
+                int cols = Math.max(2, Math.min(4,
+                        store.prefs().getInt("columns", 2)));
                 if (gridView()) {
                     row.setOrientation(LinearLayout.VERTICAL);
                     row.setGravity(Gravity.START);
+                    int col = (shown - 1) % cols;
                     LinearLayout.LayoutParams gp = new LinearLayout.LayoutParams(0, -2, 1);
-                    gp.setMargins(shown % 2 == 1 ? 0 : dp(6), dp(6),
-                            shown % 2 == 1 ? dp(6) : 0, dp(6));
+                    gp.setMargins(col == 0 ? 0 : dp(6), dp(6),
+                            col == cols - 1 ? 0 : dp(6), dp(6));
                     row.setLayoutParams(gp);
-                    if (shown % 2 == 1) {
+                    if (col == 0) {
                         gridRow = new LinearLayout(this);
                         gridRow.setOrientation(LinearLayout.HORIZONTAL);
                         gridRow.setTag("item");
@@ -1502,7 +1703,15 @@ public class MainActivity extends Activity {
                     root.addView(row);
                 }
             }
-            if (gridView() && shown % 2 == 1 && gridRow != null) {
+            int cols2 = Math.max(2, Math.min(4, store.prefs().getInt("columns", 2)));
+            if (gridView() && shown % cols2 != 0 && gridRow != null) {
+                for (int i = shown % cols2; i < cols2; i++) {
+                    View sp = new View(this);
+                    sp.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1));
+                    gridRow.addView(sp);
+                }
+            }
+            if (false) {
                 View spacer = new View(this);
                 spacer.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1));
                 gridRow.addView(spacer);
@@ -1553,13 +1762,31 @@ public class MainActivity extends Activity {
             renderSettings();
             return;
         }
+        if (req == EDIT_PHOTO) {
+            if (res == RESULT_OK && data != null && currentFolder != null) {
+                String path = data.getStringExtra("path");
+                if (path != null) uploadLocalFile(currentFolder, new File(path));
+            }
+            return;
+        }
         if (req != PICK_FILE || res != RESULT_OK || data == null || data.getData() == null) return;
         if (currentFolder == null) return;
-        Uri uri = data.getData();
+        uploadUri(currentFolder, data.getData());
+    }
+    private void uploadUri(Folder folder, Uri uri) {
         setStatus("Upload প্রস্তুত হচ্ছে…");
         new Thread(() -> {
             try {
                 String name = queryName(uri);
+                for (Item ex : allItems) {
+                    if (ex.chatId == folder.chatId
+                            && ex.name.equalsIgnoreCase(name)) {
+                        setStatus("⏭ Skip: একই নামের file folder-এ আগেই আছে — " + name);
+                        toast("⏭ একই নাম আছে, upload skip হলো");
+                        return;
+                    }
+                }
+                TransferService.start(this, "⬆ Upload: " + name);
                 File tmp = new File(getCacheDir(), "up_" + System.currentTimeMillis() + "_" + name);
                 try (InputStream in = getContentResolver().openInputStream(uri);
                      OutputStream out = new FileOutputStream(tmp)) {
@@ -1569,7 +1796,8 @@ public class MainActivity extends Activity {
                 TdApi.InputMessageContent content = new TdApi.InputMessageDocument(
                         new TdApi.InputDocument(new TdApi.InputFileLocal(tmp.getAbsolutePath()), null, true),
                         new TdApi.FormattedText(name, new TdApi.TextEntity[0]));
-                send(new TdApi.SendMessage(currentFolder.chatId, null, null, null, null, content), r -> {
+                send(new TdApi.SendMessage(folder.chatId, null, null, null, null, content), r -> {
+                    TransferService.stop(this);
                     if (r instanceof TdApi.Error) setStatus("Upload error: " + ((TdApi.Error) r).message);
                     else {
                         toast("Upload শুরু হয়েছে ⬆️");
@@ -1597,9 +1825,10 @@ public class MainActivity extends Activity {
     private void openItem(Item it, List<Item> context) {
         List<MediaActivity.Entry> playlist = new ArrayList<>();
         int start = 0;
-        if ("photo".equals(it.kind)) {
+        if ("photo".equals(it.kind) || "video".equals(it.kind)
+                || "audio".equals(it.kind)) {
             for (Item p : context) {
-                if (!"photo".equals(p.kind)) continue;
+                if (!it.kind.equals(p.kind)) continue;
                 if (p.messageId == it.messageId && p.chatId == it.chatId)
                     start = playlist.size();
                 playlist.add(entryOf(p));
@@ -1629,25 +1858,59 @@ public class MainActivity extends Activity {
         boolean isOffline = OfflineStore.get(this, key) != null;
         boolean starred = store.prefs().getStringSet("starred", new HashSet<>())
                 .contains(String.valueOf(it.messageId));
-        String[] options = {
-                ("video".equals(it.kind) || "audio".equals(it.kind))
-                        ? "▶  Play (streaming)" : "👁  Preview",
-                isOffline ? "🗑  Remove offline copy"
-                        : "⬇  Make offline (শুধু app-এর ভেতরে)",
-                "💾  Save to phone (Downloads — gallery-তে দেখা যাবে)",
-                starred ? "⭐  Star সরাও" : "⭐  Star দাও"};
+        boolean binned = store.prefs().getStringSet("recycle", new HashSet<>())
+                .contains(it.chatId + ":" + it.messageId);
+        String selKey = it.chatId + ":" + it.messageId;
+        java.util.List<String> opts = new ArrayList<>();
+        opts.add(("video".equals(it.kind) || "audio".equals(it.kind))
+                ? "▶  Play (streaming)" : "👁  Preview");
+        opts.add(selected.contains(selKey) ? "☑  Deselect" : "☐  Select (multi-select)");
+        opts.add(isOffline ? "🗑  Remove offline copy"
+                : "⬇  Make offline (শুধু app-এর ভেতরে)");
+        opts.add("💾  Save to phone (Downloads)");
+        opts.add(starred ? "⭐  Favourite সরাও" : "⭐  Favourite দাও");
+        opts.add("🏷  Tags");
+        opts.add("✏️  Rename (app-এ দেখানো নাম)");
+        opts.add("📤  Share file");
+        opts.add("🔗  Copy message link");
+        opts.add("📁  Move to folder…");
+        opts.add("🔒  Move to Vault");
+        if ("photo".equals(it.kind)) opts.add("🎨  Photo editor");
+        if (it.name.toLowerCase(Locale.ROOT).endsWith(".zip"))
+            opts.add("🗜  Extract ZIP to folder");
+        opts.add(binned ? "♻️  Restore from Recycle bin" : "🗑  Delete (Recycle bin)");
+        if (binned) opts.add("⛔  Delete permanently");
+        String[] options = opts.toArray(new String[0]);
         new AlertDialog.Builder(this).setTitle(it.name)
                 .setItems(options, (d, w) -> {
-                    if (w == 0) openItem(it, items);
-                    else if (w == 1) {
+                    String o = options[w];
+                    if (o.contains("Play") || o.contains("Preview")) openItem(it, items);
+                    else if (o.contains("Select") || o.contains("Deselect")) {
+                        if (selected.contains(selKey)) selected.remove(selKey);
+                        else selected.add(selKey);
+                        toast(selected.size() + " selected — Folder tab-এ action bar পাবে");
+                        renderItems("");
+                    }
+                    else if (o.contains("offline copy") || o.contains("Make offline")) {
                         if (isOffline) {
                             OfflineStore.remove(this, key);
                             toast("Offline copy মুছে গেছে");
                             renderItems("");
                         } else makeOffline(it);
                     }
-                    else if (w == 2) exportToDownloads(it);
-                    else toggleStar(it);
+                    else if (o.contains("Save to phone")) exportToDownloads(it);
+                    else if (o.contains("Favourite")) toggleStar(it);
+                    else if (o.contains("Tags")) editTags(it);
+                    else if (o.contains("Rename")) renameItem(it);
+                    else if (o.contains("Share file")) shareFile(it);
+                    else if (o.contains("Copy message link")) copyMessageLink(it);
+                    else if (o.contains("Move to folder")) moveItem(it, null);
+                    else if (o.contains("Move to Vault")) moveToVault(it);
+                    else if (o.contains("Photo editor")) editPhoto(it);
+                    else if (o.contains("Extract ZIP")) extractZip(it);
+                    else if (o.contains("Restore")) setBinned(it, false);
+                    else if (o.contains("permanently")) deleteForever(it);
+                    else if (o.contains("Delete")) setBinned(it, true);
                 }).show();
     }
     /** Download into app-private storage only — never gallery/Downloads. */
@@ -1658,7 +1921,7 @@ public class MainActivity extends Activity {
         }
         offlineDownloading.put(it.fileId, it);
         setStatus("⬇ Offline হচ্ছে: " + it.name);
-        send(new TdApi.DownloadFile(it.fileId, 16, 0, 0, false), r -> {
+        send(new TdApi.DownloadFile(it.fileId, 24, 0, 0, false), r -> {
             if (r instanceof TdApi.File) {
                 TdApi.File f = (TdApi.File) r;
                 if (f.local != null && f.local.isDownloadingCompleted)
@@ -1843,8 +2106,22 @@ public class MainActivity extends Activity {
             if (f.local.isDownloadingCompleted) {
                 finishOffline(off, f.local.path);
             } else if (off.size > 0) {
-                setStatus("⬇ Offline হচ্ছে: " + off.name + " • "
-                        + (f.local.downloadedPrefixSize * 100 / off.size) + "%");
+                long now = System.currentTimeMillis();
+                long[] prev = speedTrack.get(f.id);
+                String speed = "";
+                if (prev != null && now > prev[1]
+                        && f.local.downloadedPrefixSize > prev[0]) {
+                    double bps = (f.local.downloadedPrefixSize - prev[0])
+                            * 1000.0 / (now - prev[1]);
+                    long eta = bps > 1024
+                            ? (off.size - f.local.downloadedPrefixSize) / (long) bps : 0;
+                    speed = " • " + String.format(Locale.US, "%.1f MB/s", bps / 1048576.0)
+                            + (eta > 0 ? " • বাকি ~" + eta + "s" : "");
+                }
+                speedTrack.put(f.id, new long[]{f.local.downloadedPrefixSize, now});
+                setStatus("⬇ Offline: " + off.name + " • "
+                        + (f.local.downloadedPrefixSize * 100 / off.size) + "%" + speed
+                        + " • " + offlineDownloading.size() + " parallel");
             }
             return;
         }
@@ -1886,6 +2163,811 @@ public class MainActivity extends Activity {
             } catch (Exception e) {
                 setStatus("Save failed: " + e.getMessage());
             }
+        }).start();
+    }
+
+    // ---------- Folder / Photos / Account tabs ----------
+    private void showFolderTab() {
+        screen = "folders";
+        currentFolder = null;
+        showNav(true);
+        root.removeAllViews();
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        TextView h = tv("Folder", 28, INK, true);
+        h.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+        top.addView(h);
+        TextView link = tv("🔗", 18, Color.WHITE, true);
+        link.setBackground(rounded(BLUE, 999));
+        link.setPadding(dp(16), dp(12), dp(16), dp(12));
+        link.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setTitle("🔗 Linked channels")
+                .setMessage("তুমি owner/admin এমন সব Telegram channel আর Saved Messages "
+                        + "এমনিতেই folder হিসেবে দেখা যাচ্ছে (🔗 চিহ্ন)। নতুন channel "
+                        + "link করতে Telegram-এ নিজেকে admin করলেই হবে, তারপর Refresh।")
+                .setPositiveButton("Refresh", (d, w) -> loadFolders())
+                .setNegativeButton("OK", null).show());
+        top.addView(link);
+        TextView nw = tv("+ New", 16, Color.WHITE, true);
+        nw.setBackground(rounded(BLUE, 999));
+        nw.setPadding(dp(20), dp(12), dp(20), dp(12));
+        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(-2, -2);
+        nlp.setMargins(dp(10), 0, 0, 0);
+        nw.setLayoutParams(nlp);
+        nw.setOnClickListener(v -> promptNewFolder());
+        top.addView(nw);
+        root.addView(top);
+        root.addView(statusView());
+        EditText search = input(L("🔍 সব folder-এ search…", "🔍 Search files in all folders"),
+                InputType.TYPE_CLASS_TEXT);
+        root.addView(search);
+        search.setOnEditorActionListener((v, a, e) -> {
+            showLibrary("search", "🔍 " + search.getText().toString().trim(),
+                    search.getText().toString().trim());
+            return true;
+        });
+        // Date filter chips
+        LinearLayout chips = new LinearLayout(this);
+        chips.setOrientation(LinearLayout.HORIZONTAL);
+        String[][] df = {{"all", "সব"}, {"today", "আজ"}, {"week", "সপ্তাহ"},
+                {"month", "মাস"}, {"year", "বছর"}};
+        for (String[] d : df) {
+            TextView chip = tv(d[1], 13,
+                    d[0].equals(dateFilter) ? Color.WHITE : INK, true);
+            chip.setBackground(rounded(d[0].equals(dateFilter) ? BLUE : CARD_BG, 999));
+            chip.setPadding(dp(14), dp(8), dp(14), dp(8));
+            LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(-2, -2);
+            cp.setMargins(0, dp(4), dp(8), dp(4));
+            chip.setLayoutParams(cp);
+            chip.setOnClickListener(v -> {
+                dateFilter = d[0];
+                toast("📅 Date filter: " + d[1]);
+                showFolderTab();
+            });
+            chips.addView(chip);
+        }
+        root.addView(chips);
+        if (!selected.isEmpty()) root.addView(selectionBar());
+        LinearLayout tools = card(CARD_BG);
+        tools.addView(libraryRow("🔒", "Private Vault",
+                "PIN দিয়ে lock • long-press = PIN বদলাও", v -> openVault()));
+        tools.addView(divider());
+        java.util.List<OfflineStore.Entry> off = OfflineStore.list(this);
+        tools.addView(libraryRow("⬇", "Offline files",
+                off.size() + " files • " + humanSize(OfflineStore.totalSize(this)),
+                v -> showOffline()));
+        tools.addView(divider());
+        tools.addView(libraryRow("🎵", "Music", "সব audio", v -> showLibrary("audio", "🎵 Music", "")));
+        tools.addView(divider());
+        int binCount = store.prefs().getStringSet("recycle", new HashSet<>()).size();
+        tools.addView(libraryRow("🗑", "Recycle bin (" + binCount + ")",
+                "মুছা file ফেরত আনা যায়", v -> showRecycle()));
+        tools.addView(divider());
+        tools.addView(libraryRow("⧉", "Duplicate files",
+                "একই নাম+size-এর file খুঁজো", v -> showDuplicates()));
+        tools.addView(divider());
+        tools.addView(libraryRow("⭐", "Favourites", "star দেওয়া file",
+                v -> showLibrary("starred", "⭐ Favourites", "")));
+        root.addView(tools);
+        List<Folder> visible = visibleFolders();
+        sortFolders(visible);
+        for (int i = 0; i < visible.size(); i += 2) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.addView(folderCard(visible.get(i), i));
+            if (i + 1 < visible.size()) row.addView(folderCard(visible.get(i + 1), i + 1));
+            else {
+                View sp = new View(this);
+                sp.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1));
+                row.addView(sp);
+            }
+            root.addView(row);
+        }
+        if (visible.isEmpty())
+            root.addView(pillBtn(L("🔄 Refresh", "🔄 Refresh"), CARD_BG, INK, v -> loadFolders()));
+    }
+    private LinearLayout selectionBar() {
+        LinearLayout bar = card(DARK);
+        bar.addView(tv("☑ " + selected.size() + " selected", 16, Color.WHITE, true));
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.addView(selBtn("⬇ Offline", v -> {
+            for (Item it : selectedItems()) makeOffline(it);
+            selected.clear(); showFolderTab();
+        }));
+        row.addView(selBtn("📁 Move", v -> moveSelected()));
+        row.addView(selBtn("🗜 ZIP", v -> zipSelected()));
+        row.addView(selBtn("🗑 Bin", v -> {
+            for (Item it : selectedItems()) setBinned(it, true);
+            selected.clear(); showFolderTab();
+        }));
+        row.addView(selBtn("✕", v -> { selected.clear(); showFolderTab(); }));
+        bar.addView(row);
+        return bar;
+    }
+    private TextView selBtn(String s, View.OnClickListener l) {
+        TextView t = tv(s, 14, Color.WHITE, true);
+        t.setGravity(Gravity.CENTER);
+        t.setBackground(rounded(Color.parseColor("#2A3648"), 999));
+        t.setPadding(dp(10), dp(10), dp(10), dp(10));
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, -2, 1);
+        p.setMargins(dp(3), dp(8), dp(3), dp(2));
+        t.setLayoutParams(p);
+        t.setOnClickListener(l);
+        return t;
+    }
+    private List<Item> selectedItems() {
+        List<Item> out = new ArrayList<>();
+        for (Item it : allItems)
+            if (selected.contains(it.chatId + ":" + it.messageId)) out.add(it);
+        for (Item it : items)
+            if (selected.contains(it.chatId + ":" + it.messageId) && !out.contains(it))
+                out.add(it);
+        return out;
+    }
+    private void showPhotos() {
+        screen = "photos";
+        showNav(true);
+        items.clear();
+        Set<String> binned = store.prefs().getStringSet("recycle", new HashSet<>());
+        for (Item i : allItems)
+            if (("photo".equals(i.kind) || "video".equals(i.kind))
+                    && !binned.contains(i.chatId + ":" + i.messageId)) items.add(i);
+        root.removeAllViews();
+        root.addView(badge("🖼️  Photos"));
+        root.addView(heading("Photos\n", items.size() + " media", GREEN));
+        root.addView(statusView());
+        if (!statsLoaded) setStatus("এখনো সব folder লোড হয়নি — Home-এ Refresh করো।");
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        TextView slide = pillBtn("▶ Slideshow", BLUE, Color.WHITE, v -> startSlideshow());
+        slide.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+        row.addView(slide);
+        TextView cols = pillBtn("🧩 Columns: " + store.prefs().getInt("columns", 2),
+                CARD_BG, INK, v -> {
+                    int c = store.prefs().getInt("columns", 2);
+                    store.prefs().edit().putInt("columns", c >= 4 ? 2 : c + 1).apply();
+                    showPhotos();
+                });
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, -2, 1);
+        clp.setMargins(dp(10), dp(8), 0, dp(8));
+        cols.setLayoutParams(clp);
+        row.addView(cols);
+        root.addView(row);
+        root.addView(pillBtn("⬅  Back to Home", CARD_BG, INK, v -> showHome()));
+        renderItems("");
+    }
+    private void startSlideshow() {
+        List<MediaActivity.Entry> playlist = new ArrayList<>();
+        for (Item it : items) if ("photo".equals(it.kind)) playlist.add(entryOf(it));
+        if (playlist.isEmpty()) { toast("Slideshow-এর ছবি নেই"); return; }
+        MediaActivity.playlist = playlist;
+        MediaActivity.startIndex = 0;
+        MediaActivity.slideshow = true;
+        startActivity(new Intent(this, MediaActivity.class));
+    }
+
+    // ---------- Folder menu / PIN / colour / rename ----------
+    private void openFolderGated(Folder f) {
+        String pinHash = store.prefs().getString("folderpin_" + f.chatId, null);
+        if (pinHash == null) { openFolder(f); return; }
+        EditText pin = pinInput("Folder PIN");
+        new AlertDialog.Builder(this).setTitle("🔐 " + f.title)
+                .setMessage("এই folder-এ PIN দেওয়া আছে।")
+                .setView(pin)
+                .setPositiveButton("খোলো", (d, w) -> {
+                    int sep = pinHash.indexOf(':');
+                    String actual = pinHash(pinHash.substring(0, sep),
+                            pin.getText().toString().trim());
+                    if (actual.equals(pinHash.substring(sep + 1))) openFolder(f);
+                    else toast("ভুল PIN ❌");
+                })
+                .setNegativeButton("Cancel", null).show();
+    }
+    private void folderMenu(Folder f) {
+        boolean hasPin = store.prefs().getString("folderpin_" + f.chatId, null) != null;
+        String[] opts = {"📂 Open", "✏️ Rename folder", "🎨 Folder colour",
+                hasPin ? "🔐 Folder PIN সরাও" : "🔐 Folder PIN দাও",
+                "⬆ Upload here", "▶ Slideshow (photos)"};
+        new AlertDialog.Builder(this).setTitle(f.title).setItems(opts, (d, w) -> {
+            if (w == 0) openFolderGated(f);
+            else if (w == 1) {
+                EditText name = input("নতুন নাম", InputType.TYPE_CLASS_TEXT);
+                name.setText(f.title.replace("🔗 ", ""));
+                new AlertDialog.Builder(this).setTitle("Rename folder").setView(name)
+                        .setPositiveButton("Save", (dd, ww) -> {
+                            String n = name.getText().toString().trim();
+                            if (n.isEmpty()) return;
+                            send(new TdApi.SetChatTitle(f.chatId, n), r -> {
+                                if (r instanceof TdApi.Error)
+                                    toast("Rename হলো না: " + ((TdApi.Error) r).message);
+                                else { toast("নাম বদলেছে ✅"); loadFolders(); }
+                            });
+                        }).setNegativeButton("Cancel", null).show();
+            } else if (w == 2) {
+                String[] names = {"Ink", "Pink", "Grey", "Teal", "Amber", "Purple", "Blue", "Green"};
+                new AlertDialog.Builder(this).setTitle("🎨 Folder colour")
+                        .setItems(names, (dd, ww) -> {
+                            store.prefs().edit().putInt("foldercolor_" + f.chatId,
+                                    FOLDER_COLORS[ww]).apply();
+                            if ("folders".equals(screen)) showFolderTab(); else renderHome();
+                        }).show();
+            } else if (w == 3) {
+                if (hasPin) {
+                    store.prefs().edit().remove("folderpin_" + f.chatId).apply();
+                    toast("Folder PIN সরানো হয়েছে");
+                } else {
+                    EditText pin = pinInput("নতুন folder PIN (4–6 সংখ্যা)");
+                    new AlertDialog.Builder(this).setTitle("🔐 Folder PIN")
+                            .setView(pin)
+                            .setPositiveButton("বসাও", (dd, ww) -> {
+                                String p = pin.getText().toString().trim();
+                                if (!validPin(p)) { toast("PIN 4–6 সংখ্যা"); return; }
+                                byte[] sb = new byte[8];
+                                new SecureRandom().nextBytes(sb);
+                                StringBuilder salt = new StringBuilder();
+                                for (byte x : sb) salt.append(String.format(Locale.US, "%02x", x));
+                                store.prefs().edit().putString("folderpin_" + f.chatId,
+                                        salt + ":" + pinHash(salt.toString(), p)).apply();
+                                toast("🔐 Folder PIN বসানো হয়েছে");
+                            }).setNegativeButton("Cancel", null).show();
+                }
+            } else if (w == 4) {
+                currentFolder = f;
+                pickFile();
+            } else {
+                items.clear();
+                for (Item it : allItems)
+                    if (it.chatId == f.chatId) items.add(it);
+                startSlideshow();
+            }
+        }).show();
+    }
+
+    // ---------- Recycle bin / duplicates ----------
+    private void setBinned(Item it, boolean bin) {
+        Set<String> s = new HashSet<>(store.prefs().getStringSet("recycle", new HashSet<>()));
+        String k = it.chatId + ":" + it.messageId;
+        if (bin) { s.add(k); toast("🗑 Recycle bin-এ গেছে"); }
+        else { s.remove(k); toast("♻️ ফেরত এসেছে"); }
+        store.prefs().edit().putStringSet("recycle", s).apply();
+        if ("recycle".equals(screen)) showRecycle(); else renderItems("");
+    }
+    private void deleteForever(Item it) {
+        new AlertDialog.Builder(this).setTitle("চিরতরে মুছবে?")
+                .setMessage(it.name + " — Telegram থেকেও মুছে যাবে, ফেরত আসবে না।")
+                .setPositiveButton("মুছো", (d, w) ->
+                        send(new TdApi.DeleteMessages(it.chatId,
+                                new long[]{it.messageId}, true), r -> {
+                            if (r instanceof TdApi.Error)
+                                toast("মুছা গেল না: " + ((TdApi.Error) r).message);
+                            else {
+                                setBinned(it, false);
+                                allItems.remove(it); items.remove(it);
+                                toast("মুছে গেছে ⛔");
+                                if ("recycle".equals(screen)) showRecycle();
+                                else renderItems("");
+                            }
+                        }))
+                .setNegativeButton("Cancel", null).show();
+    }
+    private void showRecycle() {
+        screen = "recycle";
+        showNav(true);
+        items.clear();
+        Set<String> binned = store.prefs().getStringSet("recycle", new HashSet<>());
+        for (Item i : allItems)
+            if (binned.contains(i.chatId + ":" + i.messageId)) items.add(i);
+        root.removeAllViews();
+        root.addView(badge("🗑  Recycle bin"));
+        root.addView(heading("Recycle bin\n", items.size() + " files", ORANGE));
+        root.addView(tv("Long-press করে Restore বা চিরতরে মুছো। Cloud-এর file এখনো আছে।",
+                13, MUTED, false));
+        root.addView(statusView());
+        root.addView(pillBtn("⬅  Back to Folder", CARD_BG, INK, v -> showFolderTab()));
+        renderItems("");
+    }
+    private void showDuplicates() {
+        screen = "duplicates";
+        showNav(true);
+        items.clear();
+        java.util.Map<String, List<Item>> groups = new java.util.HashMap<>();
+        for (Item i : allItems)
+            groups.computeIfAbsent(i.name.toLowerCase(Locale.ROOT) + "|" + i.size,
+                    k -> new ArrayList<>()).add(i);
+        for (List<Item> g : groups.values())
+            if (g.size() > 1) items.addAll(g);
+        root.removeAllViews();
+        root.addView(badge("⧉  Duplicates"));
+        root.addView(heading("Duplicate files\n", items.size() + " copies", PURPLE));
+        root.addView(tv("একই নাম ও size-এর file। Long-press করে বাড়তিটা Recycle bin-এ পাঠাও।",
+                13, MUTED, false));
+        root.addView(statusView());
+        root.addView(pillBtn("⬅  Back to Folder", CARD_BG, INK, v -> showFolderTab()));
+        renderItems("");
+    }
+
+    // ---------- Tags / rename / share / move ----------
+    private void editTags(Item it) {
+        String k = "tags_" + it.chatId + "_" + it.messageId;
+        EditText e = input("যেমন: family, trip, work", InputType.TYPE_CLASS_TEXT);
+        e.setText(store.prefs().getString(k, ""));
+        new AlertDialog.Builder(this).setTitle("🏷 Tags — " + it.name).setView(e)
+                .setPositiveButton("Save", (d, w) -> {
+                    store.prefs().edit().putString(k, e.getText().toString().trim()).apply();
+                    toast("🏷 Tag save হয়েছে — search-এ tag লিখলেই পাবে");
+                }).setNegativeButton("Cancel", null).show();
+    }
+    private void renameItem(Item it) {
+        EditText e = input("নতুন নাম", InputType.TYPE_CLASS_TEXT);
+        e.setText(it.name);
+        new AlertDialog.Builder(this).setTitle("✏️ Rename").setView(e)
+                .setMessage("নামটা Nestnix-এ দেখানো হবে; Telegram-এর আসল file নাম বদলায় না।")
+                .setPositiveButton("Save", (d, w) -> {
+                    String n = e.getText().toString().trim();
+                    if (n.isEmpty()) return;
+                    store.prefs().edit().putString(
+                            "rename_" + it.chatId + "_" + it.messageId, n).apply();
+                    it.name = n;
+                    renderItems("");
+                }).setNegativeButton("Cancel", null).show();
+    }
+    private void copyMessageLink(Item it) {
+        send(new TdApi.GetMessageLink(it.chatId, it.messageId, 0, 0, "", false, false), r -> {
+            if (r instanceof TdApi.MessageLink) {
+                String link = ((TdApi.MessageLink) r).link;
+                ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                cm.setPrimaryClip(ClipData.newPlainText("Nestnix link", link));
+                toast("🔗 Link copy হয়েছে");
+            } else toast("এই file-এর link হয় না (private folder)");
+        });
+    }
+    private void shareFile(Item it) {
+        toast("Share-এর জন্য file প্রস্তুত হচ্ছে…");
+        TransferService.start(this, "📤 Share: " + it.name);
+        send(new TdApi.DownloadFile(it.fileId, 16, 0, 0, false), r -> {
+            if (r instanceof TdApi.File) {
+                TdApi.File f = (TdApi.File) r;
+                if (f.local != null && f.local.isDownloadingCompleted)
+                    doShare(it, f.local.path);
+            } else if (r instanceof TdApi.Error) {
+                TransferService.stop(this);
+                toast("Share হলো না: " + ((TdApi.Error) r).message);
+            }
+        });
+        // Completion may arrive via UpdateFile; poll briefly.
+        new Thread(() -> {
+            for (int i = 0; i < 120; i++) {
+                try { Thread.sleep(1000); } catch (InterruptedException e) { return; }
+                final boolean[] done = {false};
+                TdClient.send(new TdApi.GetFile(it.fileId), r -> {
+                    if (r instanceof TdApi.File) {
+                        TdApi.File f = (TdApi.File) r;
+                        if (f.local != null && f.local.isDownloadingCompleted) {
+                            done[0] = true;
+                            runOnUiThread(() -> doShare(it, f.local.path));
+                        }
+                    }
+                });
+                if (done[0]) return;
+            }
+        }).start();
+    }
+    private boolean shareDone = false;
+    private void doShare(Item it, String path) {
+        if (shareDone) return;
+        shareDone = true;
+        TransferService.stop(this);
+        new Thread(() -> {
+            try {
+                File dir = new File(getCacheDir(), "share");
+                dir.mkdirs();
+                File dest = new File(dir, new File(it.name).getName());
+                try (InputStream in = new FileInputStream(path);
+                     OutputStream out = new FileOutputStream(dest)) {
+                    byte[] buf = new byte[65536]; int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                }
+                runOnUiThread(() -> {
+                    shareDone = false;
+                    Uri uri = Uri.parse("content://com.eshan.nestnix.share/"
+                            + Uri.encode(dest.getName()));
+                    Intent send = new Intent(Intent.ACTION_SEND);
+                    send.setType(it.mime == null ? "*/*" : it.mime);
+                    send.putExtra(Intent.EXTRA_STREAM, uri);
+                    send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivity(Intent.createChooser(send, "Share " + it.name));
+                });
+            } catch (Exception e) {
+                shareDone = false;
+                toast("Share failed: " + e.getMessage());
+            }
+        }).start();
+    }
+    private void moveItem(Item it, Folder target) {
+        if (target == null) {
+            List<Folder> visible = visibleFolders();
+            String[] names = new String[visible.size()];
+            for (int i = 0; i < visible.size(); i++) names[i] = visible.get(i).title;
+            new AlertDialog.Builder(this).setTitle("📁 কোন folder-এ move করবে?")
+                    .setItems(names, (d, w) -> moveItem(it, visible.get(w))).show();
+            return;
+        }
+        if (target.chatId == it.chatId) { toast("File-টা ওই folder-এই আছে"); return; }
+        TransferService.start(this, "📁 Move: " + it.name);
+        send(new TdApi.ForwardMessages(target.chatId, null, it.chatId,
+                new long[]{it.messageId}, null, true, false), r -> {
+            TransferService.stop(this);
+            if (r instanceof TdApi.Error) {
+                toast("Move হলো না: " + ((TdApi.Error) r).message);
+                return;
+            }
+            send(new TdApi.DeleteMessages(it.chatId, new long[]{it.messageId}, true),
+                    dr -> {});
+            allItems.remove(it); items.remove(it);
+            toast("📁 Move হয়েছে → " + target.title);
+            renderItems("");
+        });
+    }
+    private void moveSelected() {
+        List<Item> sel = selectedItems();
+        List<Folder> visible = visibleFolders();
+        String[] names = new String[visible.size()];
+        for (int i = 0; i < visible.size(); i++) names[i] = visible.get(i).title;
+        new AlertDialog.Builder(this)
+                .setTitle("📁 " + sel.size() + " file কোন folder-এ?")
+                .setItems(names, (d, w) -> {
+                    for (Item it : sel) moveItem(it, visible.get(w));
+                    selected.clear();
+                }).show();
+    }
+    private void moveToVault(Item it) {
+        Folder v = vaultFolder();
+        if (v == null) { toast("আগে Private Vault বানাও (Folder tab)"); return; }
+        Runnable go = () -> moveItem(it, v);
+        if (vaultPinSet()) askVaultPin(go); else go.run();
+    }
+
+    // ---------- ZIP / editor / upload local ----------
+    private void uploadLocalFile(Folder folder, File file) {
+        TransferService.start(this, "⬆ Upload: " + file.getName());
+        TdApi.InputMessageContent content = new TdApi.InputMessageDocument(
+                new TdApi.InputDocument(new TdApi.InputFileLocal(file.getAbsolutePath()), null, true),
+                new TdApi.FormattedText(file.getName(), new TdApi.TextEntity[0]));
+        send(new TdApi.SendMessage(folder.chatId, null, null, null, null, content), r -> {
+            TransferService.stop(this);
+            if (r instanceof TdApi.Error) toast("Upload error: " + ((TdApi.Error) r).message);
+            else toast("⬆ Upload শুরু: " + file.getName());
+        });
+    }
+    private void downloadToCache(Item it, java.util.function.Consumer<File> cb) {
+        TransferService.start(this, "⬇ " + it.name);
+        new Thread(() -> {
+            TdClient.send(new TdApi.DownloadFile(it.fileId, 16, 0, 0, true), r -> {
+                TransferService.stop(this);
+                runOnUiThread(() -> {
+                    if (r instanceof TdApi.File
+                            && ((TdApi.File) r).local != null
+                            && ((TdApi.File) r).local.isDownloadingCompleted)
+                        cb.accept(new File(((TdApi.File) r).local.path));
+                    else toast("Download হলো না");
+                });
+            });
+        }).start();
+    }
+    private void editPhoto(Item it) {
+        OfflineStore.Entry off = OfflineStore.get(this,
+                OfflineStore.key(it.chatId, it.messageId));
+        if (off != null) {
+            currentFolder = folderById(it.chatId);
+            Intent i = new Intent(this, EditorActivity.class);
+            i.putExtra("path", OfflineStore.fileOf(this, off).getAbsolutePath());
+            startActivityForResult(i, EDIT_PHOTO);
+            return;
+        }
+        downloadToCache(it, f -> {
+            currentFolder = folderById(it.chatId);
+            Intent i = new Intent(this, EditorActivity.class);
+            i.putExtra("path", f.getAbsolutePath());
+            startActivityForResult(i, EDIT_PHOTO);
+        });
+    }
+    private Folder folderById(long chatId) {
+        for (Folder f : folders) if (f.chatId == chatId) return f;
+        return currentFolder;
+    }
+    private void zipSelected() {
+        List<Item> sel = selectedItems();
+        if (sel.isEmpty()) return;
+        Folder target = currentFolder != null ? currentFolder
+                : (visibleFolders().isEmpty() ? null : visibleFolders().get(0));
+        if (target == null) { toast("Folder নেই"); return; }
+        toast("🗜 ZIP বানানো হচ্ছে…");
+        new Thread(() -> {
+            try {
+                File zip = new File(getCacheDir(),
+                        "nestnix_" + System.currentTimeMillis() + ".zip");
+                java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(
+                        new FileOutputStream(zip));
+                for (Item it : sel) {
+                    File src = downloadSync(it);
+                    if (src == null) continue;
+                    zos.putNextEntry(new java.util.zip.ZipEntry(
+                            new File(it.name).getName()));
+                    try (InputStream in = new FileInputStream(src)) {
+                        byte[] buf = new byte[65536]; int n;
+                        while ((n = in.read(buf)) > 0) zos.write(buf, 0, n);
+                    }
+                    zos.closeEntry();
+                }
+                zos.close();
+                runOnUiThread(() -> {
+                    selected.clear();
+                    uploadLocalFile(target, zip);
+                });
+            } catch (Exception e) {
+                toast("ZIP failed: " + e.getMessage());
+            }
+        }).start();
+    }
+    /** Blocking TDLib download (background thread only). */
+    private File downloadSync(Item it) {
+        final File[] out = {null};
+        final java.util.concurrent.CountDownLatch latch =
+                new java.util.concurrent.CountDownLatch(1);
+        TdClient.send(new TdApi.DownloadFile(it.fileId, 16, 0, 0, true), r -> {
+            if (r instanceof TdApi.File && ((TdApi.File) r).local != null
+                    && ((TdApi.File) r).local.isDownloadingCompleted)
+                out[0] = new File(((TdApi.File) r).local.path);
+            latch.countDown();
+        });
+        try { latch.await(10, java.util.concurrent.TimeUnit.MINUTES); }
+        catch (InterruptedException ignored) {}
+        return out[0];
+    }
+    private void extractZip(Item it) {
+        Folder target = folderById(it.chatId);
+        toast("🗜 ZIP খোলা হচ্ছে…");
+        new Thread(() -> {
+            File src = downloadSync(it);
+            if (src == null) { toast("ZIP download হলো না"); return; }
+            try {
+                java.util.zip.ZipFile zf = new java.util.zip.ZipFile(src);
+                java.util.Enumeration<? extends java.util.zip.ZipEntry> en = zf.entries();
+                int count = 0;
+                while (en.hasMoreElements()) {
+                    java.util.zip.ZipEntry e = en.nextElement();
+                    if (e.isDirectory()) continue;
+                    String safe = new File(e.getName()).getName();
+                    File out = new File(getCacheDir(),
+                            "unz_" + System.currentTimeMillis() + "_" + safe);
+                    try (InputStream in = zf.getInputStream(e);
+                         OutputStream os = new FileOutputStream(out)) {
+                        byte[] buf = new byte[65536]; int n;
+                        while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+                    }
+                    count++;
+                    final File f = out;
+                    runOnUiThread(() -> uploadLocalFile(target, f));
+                }
+                zf.close();
+                toast("🗜 " + count + " file ZIP থেকে upload হচ্ছে");
+            } catch (Exception e) {
+                toast("ZIP খোলা গেল না: " + e.getMessage());
+            }
+        }).start();
+    }
+
+    // ---------- Account: app lock / analysis / free-up ----------
+    private LinearLayout appLockCard() {
+        LinearLayout c = card(CARD_BG);
+        c.addView(tv("🔐 App lock", 19, INK, true));
+        boolean on = LockActivity.lockOn(this);
+        c.addView(tv(on ? "On. ভুল PIN দিলে calculator খুলবে।"
+                        : "Off. PIN দিয়ে পুরো app lock করো।",
+                13, MUTED, false));
+        if (on) {
+            c.addView(pillBtn("Change PIN", BLUE, Color.WHITE, v -> promptAppPin()));
+            c.addView(lockToggle("👆 Unlock with fingerprint", "applock_fingerprint"));
+            c.addView(lockToggle("📸 Take a photo on a wrong PIN", "applock_photo"));
+            int n = LockActivity.wrongCount(this);
+            c.addView(libraryRow("🖼️", "Wrong-PIN photos (" + n + ")",
+                    "শুধু app-এর ভেতরে", v -> showWrongPhotos()));
+            c.addView(divider());
+            c.addView(libraryRow("📷", "Test the camera", "একটা test ছবি তোলো",
+                    v -> {
+                        if (checkSelfPermission(Manifest.permission.CAMERA)
+                                != PackageManager.PERMISSION_GRANTED) {
+                            requestPermissions(new String[]{Manifest.permission.CAMERA},
+                                    REQ_CAMERA);
+                        } else {
+                            LockActivity.capturePhoto(this);
+                            toast("📷 Test ছবি তোলা হচ্ছে…");
+                        }
+                    }));
+            TextView off = tv("Turn off lock", 15, Color.parseColor("#D92D20"), true);
+            off.setPadding(0, dp(12), 0, dp(4));
+            off.setOnClickListener(v -> {
+                store.prefs().edit().putBoolean("applock_on", false).apply();
+                LockActivity.unlockedThisProcess = true;
+                toast("App lock বন্ধ");
+                renderSettings();
+            });
+            c.addView(off);
+        } else {
+            c.addView(pillBtn("🔐 Set PIN & turn on", BLUE, Color.WHITE,
+                    v -> promptAppPin()));
+        }
+        return c;
+    }
+    private LinearLayout lockToggle(String title, String key) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(8), 0, dp(8));
+        TextView t = tv(title, 15, INK, true);
+        t.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+        row.addView(t);
+        Switch sw = new Switch(this);
+        sw.setChecked(store.prefs().getBoolean(key, false));
+        sw.setOnCheckedChangeListener((v, on) -> {
+            store.prefs().edit().putBoolean(key, on).apply();
+            if (on && "applock_photo".equals(key)
+                    && checkSelfPermission(Manifest.permission.CAMERA)
+                            != PackageManager.PERMISSION_GRANTED)
+                requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
+        });
+        row.addView(sw);
+        return row;
+    }
+    private void promptAppPin() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        EditText first = pinInput("নতুন PIN (4–6 সংখ্যা)");
+        EditText again = pinInput("আবার একই PIN");
+        box.addView(first); box.addView(again);
+        new AlertDialog.Builder(this).setTitle("🔐 App lock PIN")
+                .setMessage("ভুল PIN দিলে calculator খুলবে। PIN ভুলে গেলে "
+                        + "app data clear ছাড়া উপায় নেই — মনে রেখো।")
+                .setView(box)
+                .setPositiveButton("বসাও", (d, w) -> {
+                    String a = first.getText().toString().trim();
+                    if (!validPin(a)) { toast("PIN 4–6 সংখ্যা"); return; }
+                    if (!a.equals(again.getText().toString().trim())) {
+                        toast("দুই PIN মিলল না"); return;
+                    }
+                    LockActivity.setPin(this, a);
+                    LockActivity.unlockedThisProcess = true;
+                    toast("🔐 App lock চালু");
+                    renderSettings();
+                }).setNegativeButton("Cancel", null).show();
+    }
+    private void showWrongPhotos() {
+        screen = "wrongphotos";
+        showNav(true);
+        root.removeAllViews();
+        root.addView(badge("📸  Wrong-PIN photos"));
+        File[] files = LockActivity.wrongDir(this).listFiles();
+        root.addView(heading("Wrong-PIN\n",
+                (files == null ? 0 : files.length) + " photos", ORANGE));
+        root.addView(statusView());
+        if (files != null) {
+            java.util.Arrays.sort(files, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+            for (File f : files) {
+                LinearLayout row = card(CARD_BG);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                android.widget.ImageView iv = new android.widget.ImageView(this);
+                iv.setImageBitmap(BitmapFactory.decodeFile(f.getAbsolutePath()));
+                iv.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+                iv.setLayoutParams(new LinearLayout.LayoutParams(dp(64), dp(64)));
+                row.addView(iv);
+                TextView t = tv(new SimpleDateFormat("dd MMM yyyy, hh:mm a",
+                        Locale.getDefault()).format(new Date(f.lastModified())),
+                        14, INK, true);
+                t.setPadding(dp(14), 0, 0, 0);
+                t.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+                row.addView(t);
+                TextView del = tv("🗑", 18, MUTED, false);
+                del.setOnClickListener(v -> { f.delete(); showWrongPhotos(); });
+                row.addView(del);
+                root.addView(row);
+            }
+        }
+        root.addView(pillBtn("⬅  Back to Account", CARD_BG, INK, v -> renderSettings()));
+    }
+    private LinearLayout storageAnalysisCard() {
+        LinearLayout c = card(CARD_BG);
+        c.addView(tv("📊 Storage analysis", 19, INK, true));
+        c.addView(tv("মোট " + humanSize(totalSize()) + " • " + allItems.size()
+                + " files (প্রতি folder-এর সর্বশেষ 100 file ধরে)", 13, MUTED, false));
+        List<Folder> fs = visibleFolders();
+        fs.sort((a, b) -> Long.compare(b.size, a.size));
+        long max = 1;
+        for (Folder f : fs) max = Math.max(max, f.size);
+        for (Folder f : fs) {
+            c.addView(tv(f.title + " — " + humanSize(f.size)
+                    + " (" + Math.max(0, f.count) + " files)", 13, INK, false));
+            LinearLayout bar = new LinearLayout(this);
+            bar.setOrientation(LinearLayout.HORIZONTAL);
+            bar.setLayoutParams(lp(-1, dp(8), 2, 8));
+            View seg = new View(this);
+            seg.setBackground(rounded(BLUE, 999));
+            seg.setLayoutParams(new LinearLayout.LayoutParams(0, dp(8),
+                    Math.max(1f, f.size * 100f / max)));
+            bar.addView(seg);
+            View rest = new View(this);
+            rest.setLayoutParams(new LinearLayout.LayoutParams(0, dp(8),
+                    Math.max(0f, 100f - f.size * 100f / max)));
+            bar.addView(rest);
+            c.addView(bar);
+        }
+        c.addView(pillBtn("🧹 Free up space (backed-up local copy মুছো)",
+                CHIP_BG, INK, v -> freeUpSpace()));
+        return c;
+    }
+    /** Delete phone copies that Auto Backup already uploaded. Uses the
+     *  system delete-confirmation on Android 11+. */
+    private void freeUpSpace() {
+        new Thread(() -> {
+            Set<String> done = AutoBackup.doneKeys(this);
+            List<Uri> uris = new ArrayList<>();
+            long bytes = 0;
+            String[] proj = {MediaStore.MediaColumns._ID,
+                    MediaStore.MediaColumns.SIZE,
+                    MediaStore.MediaColumns.RELATIVE_PATH,
+                    MediaStore.MediaColumns.DATE_MODIFIED};
+            for (Uri base : new Uri[]{MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI}) {
+                try (Cursor cur = getContentResolver().query(base, proj, null, null, null)) {
+                    if (cur == null) continue;
+                    while (cur.moveToNext()) {
+                        long id = cur.getLong(0);
+                        long size = cur.getLong(1);
+                        String path = cur.getString(2);
+                        long mod = cur.getLong(3);
+                        for (String src : new String[]{AutoBackup.SRC_CAMERA,
+                                AutoBackup.SRC_SCREENSHOTS, AutoBackup.SRC_WHATSAPP}) {
+                            if (done.contains(src + "|ms:images:" + id + "|" + size + "|" + mod)
+                                    || done.contains(src + "|ms:video:" + id + "|" + size + "|" + mod)) {
+                                uris.add(Uri.withAppendedPath(base, String.valueOf(id)));
+                                bytes += size;
+                                break;
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+            final long totalBytes = bytes;
+            runOnUiThread(() -> {
+                if (uris.isEmpty()) {
+                    toast("মুছার মতো backed-up local copy পাওয়া যায়নি");
+                    return;
+                }
+                new AlertDialog.Builder(this).setTitle("🧹 Free up space")
+                        .setMessage(uris.size() + " file (" + humanSize(totalBytes)
+                                + ") ইতিমধ্যে backup হয়ে গেছে। ফোনের copy মুছবে? "
+                                + "Cloud-এর copy থাকবে।")
+                        .setPositiveButton("মুছো", (d, w) -> {
+                            if (Build.VERSION.SDK_INT >= 30) {
+                                try {
+                                    android.app.PendingIntent pi = MediaStore
+                                            .createDeleteRequest(getContentResolver(), uris);
+                                    startIntentSenderForResult(pi.getIntentSender(),
+                                            48, null, 0, 0, 0);
+                                } catch (Exception e) {
+                                    toast("Delete হলো না: " + e.getMessage());
+                                }
+                            } else {
+                                int n = 0;
+                                for (Uri u : uris)
+                                    try { n += getContentResolver().delete(u, null, null); }
+                                    catch (Exception ignored) {}
+                                toast(n + " file মুছেছে 🧹");
+                            }
+                        }).setNegativeButton("Cancel", null).show();
+            });
         }).start();
     }
 }
