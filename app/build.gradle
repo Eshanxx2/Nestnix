@@ -6,8 +6,8 @@ android {
         applicationId 'com.eshan.nestnix'
         minSdk 26
         targetSdk 34
-        versionCode 5
-        versionName '1.3.0'
+        versionCode 7
+        versionName '1.5.0'
         ndk { abiFilters 'arm64-v8a' }
         // Telegram API credentials come only from GitHub Actions secrets
         // at build time; empty defaults keep local/CI builds compiling.

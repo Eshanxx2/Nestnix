@@ -1,9 +1,11 @@
 package com.eshan.nestnix;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ContentValues;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -23,10 +25,10 @@ import android.view.View;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import org.drinkless.tdlib.Client;
 import org.drinkless.tdlib.TdApi;
 
 import java.io.File;
@@ -56,17 +58,28 @@ import java.security.SecureRandom;
 public class MainActivity extends Activity {
     private static final String MARKER = "Nestnix folder";
     private static final int PICK_FILE = 42;
+    private static final int PICK_TREE = 43;
+    private static final int REQ_MEDIA = 44;
+    private static final int REQ_NOTIFICATION = 45;
 
-    // Premium light palette
-    private static final int INK = Color.parseColor("#101828");
-    private static final int MUTED = Color.parseColor("#667085");
-    private static final int BLUE = Color.parseColor("#1593E6");
+    // Premium palette (Light/Dark + accent, set from prefs in applyTheme)
+    private static int INK = Color.parseColor("#101828");
+    private static int MUTED = Color.parseColor("#667085");
+    private static int BLUE = Color.parseColor("#1593E6"); // accent
     private static final int GREEN = Color.parseColor("#0E9F6E");
     private static final int ORANGE = Color.parseColor("#F97316");
     private static final int PURPLE = Color.parseColor("#7C5CFC");
-    private static final int DARK = Color.parseColor("#101828");
-    private static final int CARD_BG = Color.WHITE;
-    private static final int CHIP_BG = Color.parseColor("#EEF4FA");
+    private static int DARK = Color.parseColor("#101828");
+    private static int CARD_BG = Color.WHITE;
+    private static int CHIP_BG = Color.parseColor("#EEF4FA");
+    private static final int[] ACCENTS = {
+            Color.parseColor("#1593E6"), Color.parseColor("#0E9F6E"),
+            Color.parseColor("#7C5CFC"), Color.parseColor("#F97316"),
+            Color.parseColor("#F45B8A")};
+    private static final String[] ACCENT_NAMES = {"Blue", "Green", "Purple", "Orange", "Pink"};
+    private boolean darkTheme = false;
+    private LinearLayout navBar;
+    private ScrollView scrollView;
     private static final int[] FOLDER_COLORS = {
             Color.parseColor("#101828"), Color.parseColor("#F45B8A"),
             Color.parseColor("#8A94A6"), Color.parseColor("#12B5A5"),
@@ -74,7 +87,20 @@ public class MainActivity extends Activity {
             Color.parseColor("#1593E6"), Color.parseColor("#0E9F6E")};
 
     private SecureStore store;
-    private Client client;
+    // Shared with AutoBackupService via TdClient — never create a second
+    // TDLib client here (same database directory).
+    private final TdClient.Listener tdListener = obj -> {
+        if (obj instanceof TdApi.UpdateAuthorizationState)
+            onAuth(((TdApi.UpdateAuthorizationState) obj).authorizationState);
+        else if (obj instanceof TdApi.UpdateFile)
+            onFileUpdate(((TdApi.UpdateFile) obj).file);
+    };
+    private boolean reloginAfterClose = false;
+    private String pendingBackupSource = null; // toggle waiting on permission
+    private boolean suppressToggleEvent = false;
+    private TextView autoBackupStatus;
+    private boolean settingsPollerRunning = false;
+    private boolean settingsRunningShown = false;
     private LinearLayout root;
     private TextView status;
     private boolean ready = false;
@@ -97,22 +123,89 @@ public class MainActivity extends Activity {
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         store = new SecureStore(this);
+        applyTheme();
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(20), dp(22), dp(20), dp(28));
-        ScrollView sv = new ScrollView(this);
-        sv.setBackground(gradient());
-        sv.addView(root);
-        setContentView(sv);
+        scrollView = new ScrollView(this);
+        scrollView.setBackground(gradient());
+        scrollView.addView(root);
+        LinearLayout outer = new LinearLayout(this);
+        outer.setOrientation(LinearLayout.VERTICAL);
+        outer.addView(scrollView, new LinearLayout.LayoutParams(-1, 0, 1));
+        navBar = buildNavBar();
+        navBar.setVisibility(View.GONE);
+        outer.addView(navBar);
+        setContentView(outer);
         checkRemoteSwitch();
     }
 
     private GradientDrawable gradient() {
-        GradientDrawable g = new GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{Color.parseColor("#EAF3FC"), Color.parseColor("#F4F7FA"),
-                        Color.parseColor("#FDF6EE")});
-        return g;
+        int[] colors = darkTheme
+                ? new int[]{Color.parseColor("#0B1220"), Color.parseColor("#101A2C"),
+                        Color.parseColor("#141126")}
+                : new int[]{Color.parseColor("#EAF3FC"), Color.parseColor("#F4F7FA"),
+                        Color.parseColor("#FDF6EE")};
+        return new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, colors);
+    }
+    // ---------- Theme / preferences ----------
+    private String pref(String k, String def) { return store.prefs().getString(k, def); }
+    private void applyTheme() {
+        darkTheme = "dark".equals(pref("theme", "light"));
+        int ai = store.prefs().getInt("accent", 0);
+        if (ai < 0 || ai >= ACCENTS.length) ai = 0;
+        BLUE = ACCENTS[ai];
+        if (darkTheme) {
+            INK = Color.parseColor("#F2F6FC"); MUTED = Color.parseColor("#9AA7B8");
+            CARD_BG = Color.parseColor("#1B2436"); CHIP_BG = Color.parseColor("#26334A");
+            DARK = Color.parseColor("#0E1626");
+        } else {
+            INK = Color.parseColor("#101828"); MUTED = Color.parseColor("#667085");
+            CARD_BG = Color.WHITE; CHIP_BG = Color.parseColor("#EEF4FA");
+            DARK = Color.parseColor("#101828");
+        }
+        if (scrollView != null) scrollView.setBackground(gradient());
+        if (navBar != null) { navBar.removeAllViews(); fillNavBar(navBar); }
+    }
+    private LinearLayout buildNavBar() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setPadding(dp(10), dp(8), dp(10), dp(12));
+        fillNavBar(bar);
+        return bar;
+    }
+    private void fillNavBar(LinearLayout bar) {
+        bar.setBackgroundColor(darkTheme ? Color.parseColor("#0E1626") : Color.WHITE);
+        bar.setElevation(dp(10));
+        bar.addView(navItem("🏠", "Home", v -> { if (ready) showHome(); }));
+        bar.addView(navItem("📚", "Library", v -> { if (ready) showLibrary("media", "🖼️ Photos & videos", ""); }));
+        bar.addView(navItem("⬆", "Upload", v -> { if (ready) uploadFromHome(); }));
+        bar.addView(navItem("⚙️", "Settings", v -> { if (ready) renderSettings(); }));
+    }
+    private TextView navItem(String emoji, String label, View.OnClickListener l) {
+        TextView t = tv(emoji + "\n" + label, 12, MUTED, true);
+        t.setGravity(Gravity.CENTER);
+        t.setPadding(0, dp(6), 0, dp(4));
+        t.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+        t.setOnClickListener(l);
+        return t;
+    }
+    private void showNav(boolean show) {
+        if (navBar != null) navBar.setVisibility(show ? View.VISIBLE : View.GONE);
+    }
+    private boolean gridView() { return "grid".equals(pref("view", "grid")); }
+    private void sortItems(List<Item> list) {
+        String sort = pref("sort", "date");
+        list.sort((a, b) -> {
+            if ("name".equals(sort)) return a.name.compareToIgnoreCase(b.name);
+            if ("size".equals(sort)) return Long.compare(b.size, a.size);
+            return Integer.compare(b.date, a.date);
+        });
+    }
+    private void sortFolders(List<Folder> list) {
+        String sort = pref("sort", "date");
+        if ("name".equals(sort)) list.sort((a, b) -> a.title.compareToIgnoreCase(b.title));
+        else if ("size".equals(sort)) list.sort((a, b) -> Long.compare(b.size, a.size));
     }
 
     // ---------- Remote switch ----------
@@ -190,7 +283,7 @@ public class MainActivity extends Activity {
     }
     private TextView badge(String s) {
         TextView t = tv(s, 13, INK, true);
-        t.setBackground(rounded(Color.WHITE, 999));
+        t.setBackground(rounded(CARD_BG, 999));
         t.setPadding(dp(14), dp(7), dp(14), dp(7));
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, -2);
         p.setMargins(0, dp(6), 0, dp(6)); t.setLayoutParams(p);
@@ -219,7 +312,7 @@ public class MainActivity extends Activity {
         EditText e = new EditText(this);
         e.setHint(hint); e.setHintTextColor(MUTED); e.setTextColor(INK);
         e.setTextSize(16); e.setInputType(type);
-        e.setBackground(rounded(Color.WHITE, 999));
+        e.setBackground(rounded(CARD_BG, 999));
         e.setPadding(dp(20), dp(15), dp(20), dp(15));
         e.setLayoutParams(lp(-1, -2, 8, 8));
         e.setElevation(dp(2));
@@ -239,6 +332,7 @@ public class MainActivity extends Activity {
 
     // ---------- Login screens ----------
     private void loginHeader(String title, String sub) {
+        showNav(false);
         root.removeAllViews();
         LinearLayout top = new LinearLayout(this);
         top.setGravity(Gravity.CENTER);
@@ -322,55 +416,49 @@ public class MainActivity extends Activity {
             })));
     }
     private void resetSetup() {
-        if (client != null) { try { client.send(new TdApi.LogOut(), r -> {}); } catch (Exception ignored) {} }
-        client = null; ready = false; pendingPhone = ""; myName = "";
+        AutoBackup.requestCancel();
+        reloginAfterClose = true;
+        TdClient.send(new TdApi.LogOut(), r -> {});
+        ready = false; pendingPhone = ""; myName = "";
         folders.clear(); allItems.clear(); statsLoaded = false;
-        showPhone();
+        showConnecting();
+        setStatus("Logout হচ্ছে…");
+        // onAuth(AuthorizationStateClosed) restarts a fresh shared client,
+        // which then asks for the phone number again.
     }
 
     // ---------- TDLib ----------
     private interface Cb { void on(TdApi.Object r); }
     private void send(TdApi.Function<?> f, Cb cb) {
-        if (client == null) { toast("Not connected yet"); return; }
-        client.send(f, r -> runOnUiThread(() -> cb.on(r)),
+        boolean sent = TdClient.send(f, r -> runOnUiThread(() -> cb.on(r)),
                 e -> runOnUiThread(() -> setStatus("Error: " + e.getMessage())));
+        if (!sent) toast("Not connected yet");
     }
     private void startClient() {
-        if (client != null) return;
-        try { System.loadLibrary("tdjni"); }
-        catch (Throwable t) { setStatus("TDLib load failed: " + t.getMessage()); return; }
-        client = Client.create(obj -> {
-            if (obj instanceof TdApi.UpdateAuthorizationState)
-                onAuth(((TdApi.UpdateAuthorizationState) obj).authorizationState);
-            else if (obj instanceof TdApi.UpdateFile)
-                onFileUpdate(((TdApi.UpdateFile) obj).file);
-        }, e -> {}, e -> {});
-        send(new TdApi.GetAuthorizationState(), r -> {
+        TdClient.addListener(tdListener);
+        if (TdClient.ensureStarted() == null) {
+            setStatus("TDLib load failed: " + TdClient.loadError());
+            return;
+        }
+        // If the backup service already created/authorized the shared
+        // client, jump straight to the current state.
+        TdApi.AuthorizationState s = TdClient.authState();
+        if (s != null) onAuth(s);
+        else send(new TdApi.GetAuthorizationState(), r -> {
             if (r instanceof TdApi.AuthorizationState) onAuth((TdApi.AuthorizationState) r);
         });
+    }
+    @Override protected void onDestroy() {
+        TdClient.removeListener(tdListener);
+        super.onDestroy();
     }
     private void onAuth(TdApi.AuthorizationState s) {
         runOnUiThread(() -> {
             if (s instanceof TdApi.AuthorizationStateWaitTdlibParameters) {
-                if (BuildConfig.TELEGRAM_API_ID == 0 || BuildConfig.TELEGRAM_API_HASH.isEmpty()) {
-                    showSetupIncomplete(); return;
-                }
-                String dbKey = store.get("db_key");
-                if (dbKey == null) {
-                    dbKey = java.util.UUID.randomUUID().toString() + java.util.UUID.randomUUID();
-                    store.put("db_key", dbKey);
-                }
-                File dir = new File(getFilesDir(), "tdlib");
-                dir.mkdirs();
-                send(new TdApi.SetTdlibParameters(false,
-                        dir.getAbsolutePath(), dir.getAbsolutePath(),
-                        dbKey.getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                        true, true, true, false,
-                        BuildConfig.TELEGRAM_API_ID, BuildConfig.TELEGRAM_API_HASH,
-                        Locale.getDefault().toLanguageTag(),
-                        Build.MODEL, Build.VERSION.RELEASE, "1.3.0"), r -> {
-                    if (r instanceof TdApi.Error) setStatus("Error: " + ((TdApi.Error) r).message);
-                });
+                boolean sent = TdClient.handleWaitParameters(this, r ->
+                        runOnUiThread(() -> setStatus(
+                                "Error: " + ((TdApi.Error) r).message)));
+                if (!sent) showSetupIncomplete();
             } else if (s instanceof TdApi.AuthorizationStateWaitPhoneNumber) {
                 if (!pendingPhone.isEmpty()) {
                     showConnecting(); setStatus("কোড পাঠানো হচ্ছে…");
@@ -383,6 +471,7 @@ public class MainActivity extends Activity {
             } else if (s instanceof TdApi.AuthorizationStateWaitPassword) {
                 showPassword();
             } else if (s instanceof TdApi.AuthorizationStateReady) {
+                if (ready) return; // duplicate state delivery
                 ready = true;
                 send(new TdApi.GetMe(), r -> {
                     if (r instanceof TdApi.User) {
@@ -392,8 +481,14 @@ public class MainActivity extends Activity {
                     }
                 });
                 showHome();
+                // App-open backup scan (once per process, Wi-Fi rule inside).
+                AutoBackup.maybeStartOnOpen(this);
             } else if (s instanceof TdApi.AuthorizationStateClosed) {
-                client = null; ready = false;
+                ready = false;
+                if (reloginAfterClose) {
+                    reloginAfterClose = false;
+                    startClient(); // fresh shared client -> phone login again
+                }
             } else {
                 showConnecting();
                 setStatus("State: " + s.getClass().getSimpleName());
@@ -419,8 +514,22 @@ public class MainActivity extends Activity {
 
     private void renderHome() {
         if (!"home".equals(screen)) return;
+        showNav(true);
         root.removeAllViews();
-        root.addView(badge("🏠  Home"));
+        LinearLayout topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+        topRow.addView(badge("🏠  Home"));
+        View topSpace = new View(this);
+        topSpace.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1));
+        topRow.addView(topSpace);
+        TextView gear = tv("⚙️", 20, INK, true);
+        gear.setBackground(rounded(CARD_BG, 999));
+        gear.setPadding(dp(13), dp(8), dp(13), dp(8));
+        gear.setElevation(dp(2));
+        gear.setOnClickListener(v -> renderSettings());
+        topRow.addView(gear);
+        root.addView(topRow);
         root.addView(heading("তোমার পুরো cloud\n", "এক নজরে", GREEN));
         TextView sub = tv("Search, upload আর যেকোনো file খোলো সেকেন্ডেই।", 14, MUTED, false);
         root.addView(sub);
@@ -476,6 +585,7 @@ public class MainActivity extends Activity {
         ft.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
         fh.addView(ft);
         List<Folder> visible = visibleFolders();
+        sortFolders(visible);
         fh.addView(tv(String.valueOf(visible.size()), 16, MUTED, true));
         root.addView(fh);
         if (visible.isEmpty()) {
@@ -485,17 +595,61 @@ public class MainActivity extends Activity {
                     + "প্রতিটা folder তোমার নিজের private Telegram channel।", 13, MUTED, false));
             root.addView(empty);
         }
-        for (int i = 0; i < visible.size(); i += 2) {
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.addView(folderCard(visible.get(i), i));
-            if (i + 1 < visible.size()) row.addView(folderCard(visible.get(i + 1), i + 1));
-            else {
-                View spacer = new View(this);
-                spacer.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1));
-                row.addView(spacer);
+        if (gridView()) {
+            for (int i = 0; i < visible.size(); i += 2) {
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.addView(folderCard(visible.get(i), i));
+                if (i + 1 < visible.size()) row.addView(folderCard(visible.get(i + 1), i + 1));
+                else {
+                    View spacer = new View(this);
+                    spacer.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1));
+                    row.addView(spacer);
+                }
+                root.addView(row);
             }
-            root.addView(row);
+        } else {
+            for (int i = 0; i < visible.size(); i++) {
+                Folder f = visible.get(i);
+                LinearLayout row = card(CARD_BG);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                TextView icon = tv("📁", 22, Color.WHITE, true);
+                icon.setGravity(Gravity.CENTER);
+                icon.setBackground(rounded(FOLDER_COLORS[i % FOLDER_COLORS.length], 14));
+                icon.setPadding(dp(12), dp(9), dp(12), dp(9));
+                row.addView(icon);
+                LinearLayout t = new LinearLayout(this);
+                t.setOrientation(LinearLayout.VERTICAL);
+                t.setPadding(dp(14), 0, 0, 0);
+                t.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+                t.addView(tv(f.title, 16, INK, true));
+                t.addView(tv((f.count < 0 ? "লোড হচ্ছে…" : f.count + " files")
+                        + (f.size > 0 ? " • " + humanSize(f.size) : ""), 12, MUTED, false));
+                row.addView(t);
+                row.addView(tv("›", 24, MUTED, true));
+                row.setOnClickListener(v -> openFolder(f));
+                root.addView(row);
+            }
+        }
+
+        // Recent files
+        if (statsLoaded && !allItems.isEmpty()) {
+            TextView recT = tv("🕒 Recent files", 20, INK, true);
+            recT.setLayoutParams(lp(-1, -2, 16, 4));
+            root.addView(recT);
+            List<Item> recent = new ArrayList<>(allItems);
+            recent.sort((a, b) -> Integer.compare(b.date, a.date));
+            LinearLayout rec = card(CARD_BG);
+            int n = Math.min(5, recent.size());
+            for (int i = 0; i < n; i++) {
+                Item it = recent.get(i);
+                rec.addView(libraryRow(it.emoji, it.name,
+                        humanSize(it.size) + " • 📁 " + it.folderTitle,
+                        v -> download(it)));
+                if (i < n - 1) rec.addView(divider());
+            }
+            root.addView(rec);
         }
 
         // Library
@@ -540,13 +694,13 @@ public class MainActivity extends Activity {
         root.addView(heading("Storage\n", "by type", BLUE));
         root.addView(byTypeCard());
 
-        root.addView(pillBtn("🔄 Refresh", Color.WHITE, INK, v -> loadFolders()));
+        root.addView(pillBtn("🔄 Refresh", CARD_BG, INK, v -> loadFolders()));
         root.addView(pillBtn("Logout / লগআউট", CHIP_BG, MUTED, v -> resetSetup()));
     }
 
     private View divider() {
         View d = new View(this);
-        d.setBackgroundColor(Color.parseColor("#EAEEF3"));
+        d.setBackgroundColor(darkTheme ? Color.parseColor("#2A3850") : Color.parseColor("#EAEEF3"));
         d.setLayoutParams(lp(-1, dp(1), 6, 6));
         return d;
     }
@@ -672,7 +826,10 @@ public class MainActivity extends Activity {
     // Honest limit: this locks the app UI only — the private channel is
     // still visible inside the Telegram app itself.
     private boolean isVault(Folder f) {
-        return f.title.toLowerCase(Locale.ROOT).contains("vault");
+        // Auto Backup channels stay visible even if a chosen folder's name
+        // happens to contain "vault".
+        return !f.title.startsWith("Nestnix Backup")
+                && f.title.toLowerCase(Locale.ROOT).contains("vault");
     }
     private List<Folder> visibleFolders() {
         List<Folder> out = new ArrayList<>();
@@ -767,6 +924,299 @@ public class MainActivity extends Activity {
         };
         if (vaultPinSet()) askVaultPin(enter);
         else setVaultPin(enter);
+    }
+
+    // ---------- Settings ----------
+    private LinearLayout optionRow(String title, String value, View.OnClickListener l) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(10), 0, dp(10));
+        TextView t = tv(title, 16, INK, true);
+        t.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+        row.addView(t);
+        row.addView(tv(value + "  ›", 14, BLUE, true));
+        row.setOnClickListener(l);
+        return row;
+    }
+    private void chooseOption(String title, String[] labels, String[] values,
+                              String prefKey, Runnable after) {
+        new AlertDialog.Builder(this).setTitle(title).setItems(labels, (d, w) -> {
+            store.prefs().edit().putString(prefKey, values[w]).apply();
+            applyTheme();
+            if (after != null) after.run();
+        }).show();
+    }
+    private void renderSettings() {
+        screen = "settings";
+        showNav(true);
+        root.removeAllViews();
+        root.addView(badge("⚙️  Settings"));
+        root.addView(heading("তোমার মতো করে\n", "সাজাও", BLUE));
+        root.addView(statusView());
+        LinearLayout c = card(CARD_BG);
+        c.addView(optionRow("🌙 Theme", darkTheme ? "Dark" : "Light", v ->
+                chooseOption("Theme", new String[]{"☀️ Light", "🌙 Dark"},
+                        new String[]{"light", "dark"}, "theme", this::renderSettings)));
+        c.addView(divider());
+        // Accent colors
+        LinearLayout accRow = new LinearLayout(this);
+        accRow.setOrientation(LinearLayout.HORIZONTAL);
+        accRow.setGravity(Gravity.CENTER_VERTICAL);
+        accRow.setPadding(0, dp(10), 0, dp(10));
+        TextView accT = tv("🎨 Accent color", 16, INK, true);
+        accT.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+        accRow.addView(accT);
+        int curAccent = store.prefs().getInt("accent", 0);
+        for (int i = 0; i < ACCENTS.length; i++) {
+            final int ai = i;
+            TextView dot = tv(i == curAccent ? "✓" : "●", 15, Color.WHITE, true);
+            dot.setGravity(Gravity.CENTER);
+            dot.setBackground(rounded(ACCENTS[i], 999));
+            dot.setLayoutParams(new LinearLayout.LayoutParams(dp(34), dp(34)));
+            ((LinearLayout.LayoutParams) dot.getLayoutParams()).setMargins(dp(4), 0, 0, 0);
+            dot.setOnClickListener(v -> {
+                store.prefs().edit().putInt("accent", ai).apply();
+                applyTheme();
+                renderSettings();
+                toast("Accent: " + ACCENT_NAMES[ai]);
+            });
+            accRow.addView(dot);
+        }
+        c.addView(accRow);
+        c.addView(divider());
+        c.addView(optionRow("🧩 View", gridView() ? "Grid" : "List", v ->
+                chooseOption("View", new String[]{"🧩 Grid", "☰ List"},
+                        new String[]{"grid", "list"}, "view", this::renderSettings)));
+        c.addView(divider());
+        String sort = pref("sort", "date");
+        c.addView(optionRow("↕️ Sort by",
+                "name".equals(sort) ? "Name" : "size".equals(sort) ? "Size" : "Date", v ->
+                chooseOption("Sort by", new String[]{"🕒 Date (new first)", "🔤 Name", "📦 Size (big first)"},
+                        new String[]{"date", "name", "size"}, "sort", this::renderSettings)));
+        root.addView(c);
+        root.addView(autoBackupCard());
+        startSettingsPoller();
+        LinearLayout about = card(CARD_BG);
+        about.addView(tv("🪺 Nestnix 1.5.0", 17, INK, true));
+        about.addView(tv("তোমার নিজের Telegram cloud — প্রতিটা folder তোমার private channel।"
+                + " Vault PIN শুধু app-এর ভেতরটা lock করে।", 13, MUTED, false));
+        root.addView(about);
+        root.addView(pillBtn("⬅  Back to Home", CARD_BG, INK, v -> showHome()));
+        root.addView(pillBtn("Logout / লগআউট", CHIP_BG, MUTED, v -> resetSetup()));
+    }
+
+    // ---------- Auto Backup (Settings card) ----------
+    private LinearLayout autoBackupCard() {
+        LinearLayout c = card(CARD_BG);
+        c.addView(tv("☁️ Auto Backup", 19, INK, true));
+        TextView sub = tv("নতুন ছবি/ভিডিও নিজে নিজে তোমার private backup folder-এ"
+                + " original quality-তে উঠে যাবে। ফোনের file মুছবে না।",
+                13, MUTED, false);
+        sub.setLayoutParams(lp(-1, -2, 4, 6));
+        c.addView(sub);
+        c.addView(backupToggleRow("📷 Camera photos & videos",
+                "DCIM/Camera", AutoBackup.SRC_CAMERA));
+        c.addView(divider());
+        c.addView(backupToggleRow("📸 Screenshots photos & videos",
+                "Pictures/Screenshots", AutoBackup.SRC_SCREENSHOTS));
+        c.addView(divider());
+        c.addView(backupToggleRow("💬 WhatsApp photos & videos",
+                "WhatsApp Images & Video", AutoBackup.SRC_WHATSAPP));
+        c.addView(divider());
+        // Wi-Fi only (default ON)
+        LinearLayout wifiRow = new LinearLayout(this);
+        wifiRow.setOrientation(LinearLayout.HORIZONTAL);
+        wifiRow.setGravity(Gravity.CENTER_VERTICAL);
+        wifiRow.setPadding(0, dp(8), 0, dp(8));
+        LinearLayout wifiText = new LinearLayout(this);
+        wifiText.setOrientation(LinearLayout.VERTICAL);
+        wifiText.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+        wifiText.addView(tv("📶 Wi-Fi only", 16, INK, true));
+        wifiText.addView(tv("Mobile data-তে backup চলবে না", 12, MUTED, false));
+        wifiRow.addView(wifiText);
+        Switch wifiSwitch = new Switch(this);
+        wifiSwitch.setChecked(AutoBackup.wifiOnly(this));
+        wifiSwitch.setOnCheckedChangeListener((v, on) -> {
+            AutoBackup.setWifiOnly(this, on);
+            AutoBackup.schedulePeriodic(this);
+            if (!on) AutoBackup.scheduleOneOff(this);
+            toast(on ? "📶 Wi-Fi only চালু" : "📶 Wi-Fi only বন্ধ");
+        });
+        wifiRow.addView(wifiSwitch);
+        c.addView(wifiRow);
+        c.addView(divider());
+        // Chosen SAF folders
+        for (String treeUri : AutoBackup.safFolders(this)) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(0, dp(8), 0, dp(8));
+            TextView name = tv("📁 " + AutoBackup.safDisplayName(this, treeUri),
+                    15, INK, true);
+            name.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+            row.addView(name);
+            TextView remove = tv("✕ Remove", 13, Color.parseColor("#D92D20"), true);
+            remove.setPadding(dp(10), dp(6), dp(4), dp(6));
+            remove.setOnClickListener(v -> {
+                try {
+                    getContentResolver().releasePersistableUriPermission(
+                            Uri.parse(treeUri), Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } catch (Exception ignored) {}
+                AutoBackup.removeSafFolder(this, treeUri);
+                AutoBackup.schedulePeriodic(this);
+                toast("Folder সরানো হয়েছে");
+                renderSettings();
+            });
+            row.addView(remove);
+            c.addView(row);
+            c.addView(divider());
+        }
+        c.addView(pillBtn("+ Choose any folder", CHIP_BG, INK, v -> {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            startActivityForResult(i, PICK_TREE);
+        }));
+        settingsRunningShown = AutoBackup.isRunning();
+        autoBackupStatus = tv(AutoBackup.statusSummary(this), 13, MUTED, false);
+        autoBackupStatus.setLayoutParams(lp(-1, -2, 6, 6));
+        c.addView(autoBackupStatus);
+        if (AutoBackup.isRunning()) {
+            c.addView(pillBtn("⏸ Pause / Cancel current backup",
+                    Color.parseColor("#D92D20"), Color.WHITE, v -> {
+                        AutoBackup.requestCancel();
+                        toast("Backup pause হচ্ছে — বাকি file পরে আবার চলবে");
+                    }));
+        } else {
+            c.addView(pillBtn("☁️ Backup now", BLUE, Color.WHITE, v -> backupNow()));
+        }
+        return c;
+    }
+    private LinearLayout backupToggleRow(String title, String sub, String source) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(8), 0, dp(8));
+        LinearLayout text = new LinearLayout(this);
+        text.setOrientation(LinearLayout.VERTICAL);
+        text.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+        text.addView(tv(title, 16, INK, true));
+        text.addView(tv(sub, 12, MUTED, false));
+        row.addView(text);
+        Switch sw = new Switch(this);
+        sw.setChecked(AutoBackup.enabled(this, source));
+        sw.setOnCheckedChangeListener((v, on) -> {
+            if (suppressToggleEvent) return;
+            if (!on) {
+                AutoBackup.setEnabled(this, source, false);
+                AutoBackup.schedulePeriodic(this);
+                toast("Auto Backup বন্ধ: " + title);
+                return;
+            }
+            if (AutoBackup.hasMediaPermission(this)) {
+                enableBackupSource(source, title);
+            } else {
+                // Turn back off until permission is granted (result handler
+                // re-enables + re-renders on grant).
+                pendingBackupSource = source;
+                suppressToggleEvent = true;
+                sw.setChecked(false);
+                suppressToggleEvent = false;
+                requestPermissions(AutoBackup.mediaPermissions(), REQ_MEDIA);
+            }
+        });
+        row.addView(sw);
+        return row;
+    }
+    private void enableBackupSource(String source, String title) {
+        AutoBackup.setEnabled(this, source, true);
+        requestNotificationPermission();
+        AutoBackup.schedulePeriodic(this);
+        AutoBackup.scheduleOneOff(this);
+        toast("☁️ Auto Backup চালু: " + title);
+        renderSettings();
+    }
+    private void requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(
+                    new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                    REQ_NOTIFICATION);
+        }
+    }
+    private void backupNow() {
+        if (!AutoBackup.anyEnabled(this)) {
+            toast("আগে উপরে একটা source চালু করো বা folder choose করো");
+            return;
+        }
+        if (AutoBackup.mediaSourceEnabled(this)
+                && !AutoBackup.hasMediaPermission(this)) {
+            pendingBackupSource = null;
+            requestPermissions(AutoBackup.mediaPermissions(), REQ_MEDIA);
+            toast("ছবি/ভিডিও পড়ার permission লাগবে");
+            return;
+        }
+        if (AutoBackup.wifiOnly(this) && !AutoBackup.onWifi(this)) {
+            AutoBackup.scheduleOneOff(this);
+            toast("📶 Wi-Fi only চালু — Wi-Fi এলে backup নিজে চলবে");
+            renderSettings();
+            return;
+        }
+        requestNotificationPermission();
+        AutoBackup.startService(this);
+        toast("☁️ Backup শুরু হয়েছে");
+        renderSettings(); // shows Pause/Cancel + live status
+    }
+    @Override public void onRequestPermissionsResult(int req, String[] perms,
+                                                     int[] results) {
+        super.onRequestPermissionsResult(req, perms, results);
+        boolean allGranted = results.length > 0;
+        for (int r : results)
+            if (r != PackageManager.PERMISSION_GRANTED) allGranted = false;
+        if (req == REQ_MEDIA) {
+            if (allGranted) {
+                if (pendingBackupSource != null) {
+                    String source = pendingBackupSource;
+                    pendingBackupSource = null;
+                    enableBackupSource(source, source);
+                } else {
+                    toast("Permission পেয়েছি ✅ — আবার Backup now চাপো");
+                    if ("settings".equals(screen)) renderSettings();
+                }
+            } else {
+                pendingBackupSource = null;
+                toast("Permission ছাড়া ছবি/ভিডিও backup হবে না — toggle বন্ধ থাকল।"
+                        + " চাইলে পরে আবার চালু করে Allow দাও।");
+                if ("settings".equals(screen)) renderSettings();
+            }
+        } else if (req == REQ_NOTIFICATION && !allGranted) {
+            // Backup still runs; only the progress notification is hidden.
+            toast("Notification permission নেই — backup চলবে, কিন্তু progress"
+                    + " notification দেখা যাবে না।");
+        }
+    }
+    /** Refreshes the Auto Backup status line while Settings is open. */
+    private void startSettingsPoller() {
+        if (settingsPollerRunning) return;
+        settingsPollerRunning = true;
+        root.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (!"settings".equals(screen)) {
+                    settingsPollerRunning = false;
+                    return;
+                }
+                if (AutoBackup.isRunning() != settingsRunningShown) {
+                    settingsPollerRunning = false;
+                    renderSettings(); // Backup now <-> Pause button swap
+                    return;
+                }
+                if (autoBackupStatus != null)
+                    autoBackupStatus.setText(AutoBackup.statusSummary(MainActivity.this));
+                root.postDelayed(this, 3000);
+            }
+        }, 3000);
     }
 
     // ---------- Folder loading / stats ----------
@@ -867,6 +1317,7 @@ public class MainActivity extends Activity {
     // ---------- Folder / library file lists ----------
     private void openFolder(Folder f) {
         screen = "folder";
+        showNav(true);
         currentFolder = f;
         root.removeAllViews();
         root.addView(badge("📁  Folder"));
@@ -875,7 +1326,7 @@ public class MainActivity extends Activity {
         EditText search = input("🔍  Search files…", InputType.TYPE_CLASS_TEXT);
         root.addView(search);
         root.addView(pillBtn("⬆  Upload File", DARK, Color.WHITE, v -> pickFile()));
-        root.addView(pillBtn("⬅  Back to Home", Color.WHITE, INK, v -> showHome()));
+        root.addView(pillBtn("⬅  Back to Home", CARD_BG, INK, v -> showHome()));
         search.addTextChangedListener(new android.text.TextWatcher() {
             public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
             public void onTextChanged(CharSequence s, int a, int b, int c) { renderItems(s.toString()); }
@@ -904,6 +1355,7 @@ public class MainActivity extends Activity {
     }
     private void showLibrary(String filter, String title, String query) {
         screen = "library";
+        showNav(true);
         items.clear();
         Set<String> starred = store.prefs().getStringSet("starred", new HashSet<>());
         for (Item i : allItems) {
@@ -922,7 +1374,7 @@ public class MainActivity extends Activity {
         root.addView(heading(title + "\n", items.size() + " files", BLUE));
         root.addView(statusView());
         if (!statsLoaded) setStatus("এখনো সব folder লোড হয়নি — Home-এ গিয়ে Refresh করো।");
-        root.addView(pillBtn("⬅  Back to Home", Color.WHITE, INK, v -> showHome()));
+        root.addView(pillBtn("⬅  Back to Home", CARD_BG, INK, v -> showHome()));
         renderItems("");
     }
     private Item parseItem(TdApi.Message m, Folder f) {
@@ -958,10 +1410,12 @@ public class MainActivity extends Activity {
         runOnUiThread(() -> {
             for (int i = root.getChildCount() - 1; i >= 0; i--)
                 if ("item".equals(root.getChildAt(i).getTag())) root.removeViewAt(i);
+            sortItems(items);
             String q = query.toLowerCase(Locale.ROOT);
             SimpleDateFormat fmt = new SimpleDateFormat("dd MMM yyyy", Locale.getDefault());
             Set<String> starred = store.prefs().getStringSet("starred", new HashSet<>());
             int shown = 0;
+            LinearLayout gridRow = null;
             for (Item it : items) {
                 if (!q.isEmpty() && !it.name.toLowerCase(Locale.ROOT).contains(q)) continue;
                 shown++;
@@ -989,7 +1443,28 @@ public class MainActivity extends Activity {
                 row.addView(tv("⬇", 20, BLUE, true));
                 row.setOnClickListener(v -> download(it));
                 row.setOnLongClickListener(v -> { toggleStar(it); return true; });
-                root.addView(row);
+                if (gridView()) {
+                    row.setOrientation(LinearLayout.VERTICAL);
+                    row.setGravity(Gravity.START);
+                    LinearLayout.LayoutParams gp = new LinearLayout.LayoutParams(0, -2, 1);
+                    gp.setMargins(shown % 2 == 1 ? 0 : dp(6), dp(6),
+                            shown % 2 == 1 ? dp(6) : 0, dp(6));
+                    row.setLayoutParams(gp);
+                    if (shown % 2 == 1) {
+                        gridRow = new LinearLayout(this);
+                        gridRow.setOrientation(LinearLayout.HORIZONTAL);
+                        gridRow.setTag("item");
+                        root.addView(gridRow);
+                    }
+                    if (gridRow != null) gridRow.addView(row);
+                } else {
+                    root.addView(row);
+                }
+            }
+            if (gridView() && shown % 2 == 1 && gridRow != null) {
+                View spacer = new View(this);
+                spacer.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1));
+                gridRow.addView(spacer);
             }
             if (shown == 0) {
                 LinearLayout empty = card(CARD_BG);
@@ -1018,6 +1493,25 @@ public class MainActivity extends Activity {
     // ---------- Upload / download ----------
     @Override protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
+        if (req == PICK_TREE) {
+            if (res != RESULT_OK || data == null || data.getData() == null) return;
+            Uri tree = data.getData();
+            try {
+                getContentResolver().takePersistableUriPermission(tree,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (SecurityException e) {
+                toast("Folder permission রাখা গেল না — আবার choose করো");
+                return;
+            }
+            AutoBackup.addSafFolder(this, tree.toString());
+            requestNotificationPermission();
+            AutoBackup.schedulePeriodic(this);
+            AutoBackup.scheduleOneOff(this);
+            toast("📁 Folder যোগ হয়েছে: "
+                    + AutoBackup.safDisplayName(this, tree.toString()));
+            renderSettings();
+            return;
+        }
         if (req != PICK_FILE || res != RESULT_OK || data == null || data.getData() == null) return;
         if (currentFolder == null) return;
         Uri uri = data.getData();

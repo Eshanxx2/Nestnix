@@ -15,7 +15,7 @@ Nestnix turns your own Telegram account into cloud storage. Each **folder is a p
 3. **➕ New Folder** দিয়ে folder বানাও → folder খুলে **⬆️ Upload File**।
 4. File-এ চাপ দিলে **Downloads/Nestnix/**-এ download হবে।
 
-## Features (v1.3.0)
+## Features (v1.5.0)
 
 - API ID/Hash GitHub Actions secret (`TG_API_ID`/`TG_API_HASH`) থেকে build-এ বসে; user-কে শুধু phone + OTP দিতে হয়
 - Phone + OTP login, 2-step password support (TDLib)
@@ -23,6 +23,8 @@ Nestnix turns your own Telegram account into cloud storage. Each **folder is a p
 - File list (document/photo/video/audio), filename search, মোট size dashboard
 - Upload (document picker), download to Downloads/Nestnix
 - Premium light interface (v1.2.0): dark storage card, রঙিন folder grid, Library, storage-by-type — সব হিসাব আসল file থেকে
+- **Premium theme + Settings (v1.4.0):** Light/Dark theme, 5 accent colors, Grid/List view, sort by Date/Name/Size, Recent files on Home, bottom navigation (Home/Library/Upload/Settings) — সব choice ফোনে save থাকে।
+- **Auto Backup (v1.5.0):** Settings → Auto Backup থেকে Camera / Screenshots / WhatsApp photos & videos আলাদা toggle করে চালু করা যায়, সাথে "+ Choose any folder" দিয়ে যেকোনো folder (SAF) যোগ করা যায়। প্রতিটা source-এর জন্য আলাদা private channel ("Nestnix Backup — Camera" ইত্যাদি) তৈরি হয়; file original quality-তে document হিসেবে, আসল filename-এই ওঠে। Wi-Fi only default চালু — mobile data-তে backup চলবে না, Wi-Fi এলে নিজে চলবে। Backup app খুললে, প্রতি ঘণ্টায় background-এ (JobScheduler), আর "Backup now" চাপলে চলে; notification-এ progress ও Pause/Cancel থাকে। একই file দুইবার ওঠে না (ফোনে dedupe তালিকা থাকে, Telegram-এ পাঠানো সফল হলেই তালিকায় ওঠে)। ফোনের file কখনো মোছা হয় না।
 - **Private Vault PIN lock (v1.3.0):** প্রথমবার Vault খুললে 4–6 সংখ্যার PIN বসাতে হয় (দুবার দিয়ে নিশ্চিত); PIN নিজে কোথাও থাকে না, শুধু salted hash encrypted storage-এ থাকে। Vault folder সাধারণ folder grid, Library, search, storage হিসাব আর Home upload তালিকা থেকে লুকানো — শুধু Private Vault row থেকে PIN দিয়ে খোলে। Vault row-তে long-press করলে পুরনো PIN দিয়ে নতুন PIN বসানো যায়।
 
 ## সীমাবদ্ধতা / Honest limits
@@ -30,7 +32,9 @@ Nestnix turns your own Telegram account into cloud storage. Each **folder is a p
 - এটা Telegram-এর নিয়মের ভেতরেই চলে: file size limit, flood-wait/rate limit Telegram-ই ঠিক করে। "Unlimited free storage forever" বলে কিছু নেই — Telegram policy বদলালে সীমা বদলাতে পারে।
 - গুরুত্বপূর্ণ file-এর একমাত্র copy এখানে রেখো না; backup রাখো।
 - Folder channel গুলো Telegram app-এও দেখা যাবে (private channel হিসেবে) — মুছে ফেললে file-ও যাবে।
-- v1-এ gallery grid, auto-backup, pause/resume এখনো নেই; পরে আসবে।
+- Gallery grid এখনো নেই; পরে আসবে। Auto Backup-এর pause মানে চলমান run থামানো — বাকি file পরের run-এ ওঠে, মাঝপথের একটা file আবার শুরু থেকে উঠতে পারে।
+- Auto Backup শুধু তখনই চলবে যখন Nestnix-এ login করা আছে; logout থাকলে background backup "login needed" বলে থামবে। Android-এর background সীমা (battery saver, dataSync foreground-service সময়সীমা) বড় backup-কে পরের run-এ ঠেলে দিতে পারে — dedupe থাকায় file হারায় না, শুধু দেরি হয়।
+- Backup folder গুলো সাধারণ folder হিসেবেই Home-এ দেখা যাবে (private channel বলে Telegram app-এও দেখা যাবে)। App uninstall/reinstall করলে dedupe তালিকা মুছে যায় — তখন আগের file আবার উঠতে পারে (duplicate)।
 - Vault PIN শুধু Nestnix app-এর ভেতরটা lock করে; Vault-এর private channel Telegram app-এও দেখা যাবে। PIN ভুলে গেলে app থেকে PIN ফেরত/ reset করা যায় না।
 
 ## Remote switch / Kill switch
