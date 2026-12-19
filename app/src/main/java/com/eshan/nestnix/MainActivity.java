@@ -42,6 +42,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
 
 /**
  * Nestnix — Telegram cloud storage (premium light UI, original design).
@@ -365,7 +368,7 @@ public class MainActivity extends Activity {
                         true, true, true, false,
                         BuildConfig.TELEGRAM_API_ID, BuildConfig.TELEGRAM_API_HASH,
                         Locale.getDefault().toLanguageTag(),
-                        Build.MODEL, Build.VERSION.RELEASE, "1.2.0"), r -> {
+                        Build.MODEL, Build.VERSION.RELEASE, "1.3.0"), r -> {
                     if (r instanceof TdApi.Error) setStatus("Error: " + ((TdApi.Error) r).message);
                 });
             } else if (s instanceof TdApi.AuthorizationStateWaitPhoneNumber) {
@@ -448,7 +451,7 @@ public class MainActivity extends Activity {
         dark.addView(darkTop);
         dark.addView(tv(statsLoaded ? humanSize(totalSize()) : "—", 40, Color.WHITE, true));
         dark.addView(tv(statsLoaded
-                ? allItems.size() + " files • " + folders.size() + " folders"
+                ? allItems.size() + " files • " + visibleFolders().size() + " folders"
                 : "হিসাব লোড হচ্ছে…", 14, Color.parseColor("#C7D2E0"), false));
         LinearLayout btnRow = new LinearLayout(this);
         btnRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -472,20 +475,21 @@ public class MainActivity extends Activity {
         TextView ft = tv("Folders", 20, INK, true);
         ft.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
         fh.addView(ft);
-        fh.addView(tv(String.valueOf(folders.size()), 16, MUTED, true));
+        List<Folder> visible = visibleFolders();
+        fh.addView(tv(String.valueOf(visible.size()), 16, MUTED, true));
         root.addView(fh);
-        if (folders.isEmpty()) {
+        if (visible.isEmpty()) {
             LinearLayout empty = card(CARD_BG);
             empty.addView(tv("এখনো কোনো folder নেই।", 15, INK, true));
             empty.addView(tv("উপরে Folder বাটনে চাপ দিয়ে প্রথম folder বানাও — "
                     + "প্রতিটা folder তোমার নিজের private Telegram channel।", 13, MUTED, false));
             root.addView(empty);
         }
-        for (int i = 0; i < folders.size(); i += 2) {
+        for (int i = 0; i < visible.size(); i += 2) {
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
-            row.addView(folderCard(folders.get(i), i));
-            if (i + 1 < folders.size()) row.addView(folderCard(folders.get(i + 1), i + 1));
+            row.addView(folderCard(visible.get(i), i));
+            if (i + 1 < visible.size()) row.addView(folderCard(visible.get(i + 1), i + 1));
             else {
                 View spacer = new View(this);
                 spacer.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1));
@@ -525,10 +529,11 @@ public class MainActivity extends Activity {
         vt.setPadding(dp(14), 0, 0, 0);
         vt.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
         vt.addView(tv("Private Vault", 16, INK, true));
-        vt.addView(tv("আলাদা private folder • PIN শীঘ্রই আসছে", 12, GREEN, false));
+        vt.addView(tv("PIN দিয়ে lock করা • long-press = PIN বদলাও", 12, GREEN, false));
         vault.addView(vt);
         vault.addView(tv("›", 24, MUTED, true));
         vault.setOnClickListener(v -> openVault());
+        vault.setOnLongClickListener(v -> { changeVaultPin(); return true; });
         root.addView(vault);
 
         // By type / storage
@@ -635,16 +640,22 @@ public class MainActivity extends Activity {
     private void promptNewFolder() {
         EditText name = input("Folder name", InputType.TYPE_CLASS_TEXT);
         new AlertDialog.Builder(this).setTitle("নতুন Folder").setView(name)
-                .setPositiveButton("Create", (d, w) -> createFolder(name.getText().toString().trim()))
+                .setPositiveButton("Create", (d, w) -> {
+                    String n = name.getText().toString().trim();
+                    if (n.toLowerCase(Locale.ROOT).contains("vault")) {
+                        toast("Vault-এর জন্য নিচের Private Vault row ব্যবহার করো");
+                    } else createFolder(n);
+                })
                 .setNegativeButton("Cancel", null).show();
     }
     private void uploadFromHome() {
-        if (folders.isEmpty()) { toast("আগে একটা folder বানাও"); return; }
-        String[] names = new String[folders.size()];
-        for (int i = 0; i < folders.size(); i++) names[i] = folders.get(i).title;
+        List<Folder> visible = visibleFolders();
+        if (visible.isEmpty()) { toast("আগে একটা folder বানাও"); return; }
+        String[] names = new String[visible.size()];
+        for (int i = 0; i < visible.size(); i++) names[i] = visible.get(i).title;
         new AlertDialog.Builder(this).setTitle("কোন folder-এ upload করবে?")
                 .setItems(names, (d, w) -> {
-                    currentFolder = folders.get(w);
+                    currentFolder = visible.get(w);
                     pickFile();
                 }).show();
     }
@@ -653,13 +664,109 @@ public class MainActivity extends Activity {
         i.setType("*/*"); i.addCategory(Intent.CATEGORY_OPENABLE);
         startActivityForResult(i, PICK_FILE);
     }
-    private void openVault() {
-        for (Folder f : folders)
-            if (f.title.toLowerCase(Locale.ROOT).contains("vault")) { openFolder(f); return; }
-        new AlertDialog.Builder(this).setTitle("🔒 Private Vault")
-                .setMessage("Vault-এর জন্য আলাদা একটা private folder বানানো হবে।")
-                .setPositiveButton("বানাও", (d, w) -> createFolder("Private Vault"))
+    // ---------- Private Vault (PIN lock) ----------
+    // The vault folder is hidden from the folder grid, Library, search,
+    // storage-by-type and the Home upload picker; it only opens from the
+    // Private Vault row after the PIN. The PIN itself is never stored:
+    // a salted SHA-256 hash lives in SecureStore (AndroidKeyStore-encrypted).
+    // Honest limit: this locks the app UI only — the private channel is
+    // still visible inside the Telegram app itself.
+    private boolean isVault(Folder f) {
+        return f.title.toLowerCase(Locale.ROOT).contains("vault");
+    }
+    private List<Folder> visibleFolders() {
+        List<Folder> out = new ArrayList<>();
+        for (Folder f : folders) if (!isVault(f)) out.add(f);
+        return out;
+    }
+    private Folder vaultFolder() {
+        for (Folder f : folders) if (isVault(f)) return f;
+        return null;
+    }
+    private boolean vaultPinSet() {
+        return store.get("vault_pin") != null;
+    }
+    private String pinHash(String salt, String pin) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] h = md.digest((salt + ":" + pin).getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (byte b : h) sb.append(String.format(Locale.US, "%02x", b));
+            return sb.toString();
+        } catch (Exception e) { return ""; }
+    }
+    private boolean vaultPinMatches(String pin) {
+        String saved = store.get("vault_pin");
+        if (saved == null) return false;
+        int sep = saved.indexOf(':');
+        if (sep < 0) return false;
+        String expected = saved.substring(sep + 1);
+        String actual = pinHash(saved.substring(0, sep), pin);
+        return MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8),
+                actual.getBytes(StandardCharsets.UTF_8));
+    }
+    private EditText pinInput(String hint) {
+        EditText e = input(hint, InputType.TYPE_CLASS_NUMBER
+                | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        e.setFilters(new android.text.InputFilter[]{
+                new android.text.InputFilter.LengthFilter(6)});
+        return e;
+    }
+    private boolean validPin(String pin) {
+        return pin.length() >= 4 && pin.length() <= 6
+                && pin.chars().allMatch(Character::isDigit);
+    }
+    private void setVaultPin(Runnable after) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        EditText first = pinInput("নতুন PIN (4–6 সংখ্যা)");
+        EditText again = pinInput("আবার একই PIN");
+        box.addView(first); box.addView(again);
+        new AlertDialog.Builder(this).setTitle("🔒 Vault PIN বসাও")
+                .setMessage("এই PIN ছাড়া Vault খুলবে না। PIN ভুলে গেলে app থেকে"
+                        + " ফেরত পাওয়া যাবে না — মনে রেখো।")
+                .setView(box)
+                .setPositiveButton("বসাও", (d, w) -> {
+                    String a = first.getText().toString().trim();
+                    String b = again.getText().toString().trim();
+                    if (!validPin(a)) { toast("PIN 4–6টা সংখ্যা হতে হবে"); return; }
+                    if (!a.equals(b)) { toast("দুই PIN মিলল না, আবার চেষ্টা করো"); return; }
+                    byte[] saltBytes = new byte[16];
+                    new SecureRandom().nextBytes(saltBytes);
+                    StringBuilder salt = new StringBuilder();
+                    for (byte x : saltBytes) salt.append(String.format(Locale.US, "%02x", x));
+                    store.put("vault_pin", salt + ":" + pinHash(salt.toString(), a));
+                    toast("Vault PIN বসানো হয়েছে 🔒");
+                    if (after != null) after.run();
+                })
                 .setNegativeButton("Cancel", null).show();
+    }
+    private void askVaultPin(Runnable after) {
+        EditText pin = pinInput("Vault PIN");
+        new AlertDialog.Builder(this).setTitle("🔒 Private Vault")
+                .setMessage("Vault খুলতে PIN দাও।")
+                .setView(pin)
+                .setPositiveButton("খোলো", (d, w) -> {
+                    if (vaultPinMatches(pin.getText().toString().trim())) after.run();
+                    else toast("ভুল PIN ❌");
+                })
+                .setNegativeButton("Cancel", null).show();
+    }
+    private void changeVaultPin() {
+        if (!vaultPinSet()) { setVaultPin(null); return; }
+        askVaultPin(() -> setVaultPin(null));
+    }
+    private void openVault() {
+        Runnable enter = () -> {
+            Folder v = vaultFolder();
+            if (v != null) { openFolder(v); return; }
+            new AlertDialog.Builder(this).setTitle("🔒 Private Vault")
+                    .setMessage("Vault-এর জন্য আলাদা একটা private folder বানানো হবে।")
+                    .setPositiveButton("বানাও", (d, w) -> createFolder("Private Vault"))
+                    .setNegativeButton("Cancel", null).show();
+        };
+        if (vaultPinSet()) askVaultPin(enter);
+        else setVaultPin(enter);
     }
 
     // ---------- Folder loading / stats ----------
@@ -741,7 +848,11 @@ public class MainActivity extends Activity {
                 if (r instanceof TdApi.Messages) {
                     for (TdApi.Message m : ((TdApi.Messages) r).messages) {
                         Item it = parseItem(m, f);
-                        if (it != null) { allItems.add(it); f.count++; f.size += it.size; }
+                        if (it != null) {
+                            // Vault files stay out of Library/search/stats.
+                            if (!isVault(f)) allItems.add(it);
+                            f.count++; f.size += it.size;
+                        }
                     }
                 }
                 if (--pending[0] == 0) {
