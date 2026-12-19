@@ -14,12 +14,10 @@ import android.graphics.Color;
 import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.pdf.PdfRenderer;
-import android.media.MediaPlayer;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
-import android.os.PowerManager;
 import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -33,16 +31,38 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
+import android.widget.ProgressBar;
 import android.widget.Toast;
+
+import androidx.media3.common.C;
+import androidx.media3.common.MediaItem;
+import androidx.media3.common.PlaybackException;
+import androidx.media3.common.Player;
+import androidx.media3.common.VideoSize;
+import androidx.media3.datasource.BaseDataSource;
+import androidx.media3.datasource.DataSource;
+import androidx.media3.datasource.DataSpec;
+import androidx.media3.exoplayer.DefaultRenderersFactory;
+import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.source.ProgressiveMediaSource;
+import androidx.media3.extractor.DefaultExtractorsFactory;
+
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory;
 
 import org.drinkless.tdlib.TdApi;
 
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * In-app media viewer/player.
@@ -86,8 +106,8 @@ public class MediaActivity extends Activity {
         try {
             if (player != null && playerPrepared && cur != null
                     && ("video".equals(cur.kind) || "audio".equals(cur.kind))) {
-                int pos = player.getCurrentPosition();
-                int dur = player.getDuration();
+                int pos = (int) player.getCurrentPosition();
+                int dur = (int) player.getDuration();
                 if (dur > 0 && pos > 3000 && pos < dur - 5000)
                     getSharedPreferences("nestnix_secure", MODE_PRIVATE).edit()
                             .putInt(resumeKey(), pos).apply();
@@ -123,7 +143,13 @@ public class MediaActivity extends Activity {
     private long startThreshold = 0;
     private boolean playerStarted = false;
     private boolean playerPrepared = false;
-    private MediaPlayer player;
+    private ExoPlayer player;
+    private final AtomicBoolean sourceCancelled = new AtomicBoolean(false);
+    private LinearLayout loadingOverlay;
+    private TextView loadingText;
+    private LinearLayout errorOverlay;
+    private boolean wantPlayWhenReady = true;
+    private long pendingSeekMs = -1;
     private boolean surfaceReady = false;
     private boolean userPaused = false;
     private float speed = 1f;
@@ -288,6 +314,11 @@ public class MediaActivity extends Activity {
         stage.removeAllViews();
         photoView = null;
         surfaceView = null;
+        loadingOverlay = null;
+        errorOverlay = null;
+        wantPlayWhenReady = true;
+        pendingSeekMs = -1;
+        sourceCancelled.set(false);
         boolean isPlayer = "video".equals(cur.kind) || "audio".equals(cur.kind);
         controls.setVisibility(isPlayer ? View.VISIBLE : View.GONE);
         playBtn.setText("▶");
@@ -305,6 +336,7 @@ public class MediaActivity extends Activity {
             return;
         }
         setStatus("লোড হচ্ছে…");
+        if ("video".equals(cur.kind) || "audio".equals(cur.kind)) showLoading("লোড হচ্ছে…");
         if ("photo".equals(cur.kind) && cur.miniThumb != null) {
             Bitmap mini = BitmapFactory.decodeByteArray(cur.miniThumb, 0, cur.miniThumb.length);
             if (mini != null) {
@@ -352,7 +384,7 @@ public class MediaActivity extends Activity {
         surfaceView.getHolder().addCallback(new SurfaceHolder.Callback() {
             public void surfaceCreated(SurfaceHolder h) {
                 surfaceReady = true;
-                if (player != null) player.setDisplay(h);
+                if (player != null && surfaceView != null) player.setVideoSurfaceView(surfaceView);
                 maybeStartPlayer();
             }
             public void surfaceChanged(SurfaceHolder h, int f, int w, int ht) {}
@@ -399,7 +431,9 @@ public class MediaActivity extends Activity {
         }
         updateBufferUi();
         if ("video".equals(cur.kind) || "audio".equals(cur.kind)) {
-            maybeStartPlayer();
+            if (localPath != null) maybeStartPlayer();
+            else if (cur.size > 0)
+                showLoading("Buffering… " + (downloadedBytes * 100 / cur.size) + "%\n" + cur.name);
         } else if (downloadComplete) {
             onLocalReady();
         } else if (cur.size > 0) {
@@ -418,6 +452,7 @@ public class MediaActivity extends Activity {
                             (cur.size - downloadedBytes) / (long) speedBps) + "s"
                     : "";
             setStatus("Streaming… buffered " + (downloadedBytes * 100 / cur.size) + "%" + eta);
+            if (!playerPrepared) showLoading("Buffering… " + (downloadedBytes * 100 / cur.size) + "%" + eta + "\n" + cur.name);
         }
         if (downloadComplete && playerPrepared) setStatus("");
     }
@@ -578,80 +613,364 @@ public class MediaActivity extends Activity {
         setStatus("");
     }
 
-    // ---------- Streaming player ----------
+    // ---------- Streaming player (Media3 ExoPlayer + FFmpeg) ----------
+    // Universal playback: ExoPlayer extractors cover mp4/mkv/webm/mov/
+    // ts/m2ts/avi/flv/3gp/mpg containers; the NextLib FFmpeg extension
+    // (GPL-3.0) software-decodes codecs the phone lacks (AC3/DTS/Opus,
+    // HEVC/VP9/AV1 fallback). Tap = autoplay, no format picker.
+    //
+    // The old MediaPlayer opened the still-growing TDLib file directly:
+    // its extractor hit EOF / missing moov and failed with
+    // "not supported" for most online videos. Instead ExoPlayer reads
+    // through GrowingFileDataSource, which knows the full size up front
+    // and simply blocks (buffering) until TDLib has downloaded the
+    // requested bytes — including moov-at-end and seek targets.
     private void maybeStartPlayer() {
         if (playerStarted || localPath == null) return;
         if ("video".equals(cur.kind) && !surfaceReady) return;
-        boolean enough = downloadComplete || downloadedBytes >= startThreshold;
-        if (!enough) {
-            if (cur.size > 0)
-                setStatus("Buffering… " + (downloadedBytes * 100 / cur.size) + "%");
-            return;
-        }
         playerStarted = true;
+        sourceCancelled.set(false);
         try {
-            player = new MediaPlayer();
-            player.setWakeMode(getApplicationContext(), PowerManager.PARTIAL_WAKE_LOCK);
+            NextRenderersFactory renderers = new NextRenderersFactory(this);
+            renderers.setExtensionRendererMode(
+                    DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER);
+            player = new ExoPlayer.Builder(this, renderers).build();
             if ("video".equals(cur.kind) && surfaceView != null)
-                player.setDisplay(surfaceView.getHolder());
-            player.setDataSource(localPath);
-            player.setOnPreparedListener(mp -> {
-                playerPrepared = true;
-                applySpeed();
-                int resume = getSharedPreferences("nestnix_secure", MODE_PRIVATE)
-                        .getInt(resumeKey(), 0);
-                if (resume > 3000 && mp.getDuration() > resume + 5000) {
-                    mp.seekTo(resume);
-                    setStatus("⏩ আগের জায়গা থেকে চলছে (" + fmtTime(resume) + ")");
+                player.setVideoSurfaceView(surfaceView);
+            player.setWakeMode(C.WAKE_MODE_NETWORK);
+            DataSource.Factory factory = () -> new GrowingFileDataSource();
+            DefaultExtractorsFactory extractors = new DefaultExtractorsFactory()
+                    .setConstantBitrateSeekingEnabled(true);
+            ProgressiveMediaSource source = new ProgressiveMediaSource.Factory(
+                    factory, extractors)
+                    .createMediaSource(new MediaItem.Builder()
+                            .setUri("nestnix://stream/" + cur.fileId)
+                            .setMimeType(mimeHint())
+                            .build());
+            player.addListener(new Player.Listener() {
+                @Override public void onPlaybackStateChanged(int state) {
+                    if (state == Player.STATE_READY) {
+                        playerPrepared = true;
+                        hideLoading();
+                        hideError();
+                        applySpeed();
+                        if (pendingSeekMs > 0) {
+                            player.seekTo(pendingSeekMs);
+                            pendingSeekMs = -1;
+                        } else {
+                            int resume = getSharedPreferences("nestnix_secure", MODE_PRIVATE)
+                                    .getInt(resumeKey(), 0);
+                            if (resume > 3000 && player.getDuration() > resume + 5000) {
+                                player.seekTo(resume);
+                                setStatus("⏩ আগের জায়গা থেকে চলছে (" + fmtTime(resume) + ")");
+                            }
+                        }
+                        playBtn.setText(player.isPlaying() ? "⏸" : "▶");
+                        updateBufferUi();
+                        handler.removeCallbacks(tick);
+                        handler.post(tick);
+                        if ("audio".equals(cur.kind)) showAudioNotification();
+                    } else if (state == Player.STATE_BUFFERING) {
+                        if (!playerPrepared)
+                            showLoading("Buffering…"
+                                    + (cur.size > 0 && !downloadComplete
+                                       ? " " + (downloadedBytes * 100 / cur.size) + "%" : "")
+                                    + "\n" + cur.name);
+                        else setStatus("Buffering…");
+                    } else if (state == Player.STATE_ENDED) {
+                        playBtn.setText("▶");
+                        seekBar.setProgress(1000);
+                        cancelAudioNotification();
+                        getSharedPreferences("nestnix_secure", MODE_PRIVATE).edit()
+                                .remove(resumeKey()).apply();
+                        if (index + 1 < playlist.size()) step(1);
+                    }
                 }
-                if (!userPaused) mp.start();
-                playBtn.setText(mp.isPlaying() ? "⏸" : "▶");
-                updateBufferUi();
-                handler.post(tick);
-                if ("audio".equals(cur.kind)) showAudioNotification();
-            });
-            player.setOnCompletionListener(mp -> {
-                playBtn.setText("▶");
-                seekBar.setProgress(1000);
-                cancelAudioNotification();
-                getSharedPreferences("nestnix_secure", MODE_PRIVATE).edit()
-                        .remove(resumeKey()).apply();
-                if (index + 1 < playlist.size()) step(1);
-            });
-            player.setOnErrorListener((mp, what, extra) -> {
-                if (!downloadComplete) {
-                    // Not enough buffered yet (e.g. moov atom at file end):
-                    // wait for more data, then retry.
-                    releasePlayerOnly();
-                    playerStarted = false;
-                    playerPrepared = false;
-                    startThreshold = Math.min(cur.size > 0 ? cur.size : Long.MAX_VALUE,
-                            Math.max(startThreshold * 2, downloadedBytes + 1024L * 1024));
-                    setStatus("Buffering আরও হচ্ছে…");
-                    maybeStartPlayer();
-                } else {
-                    setStatus("⚠️ এই format/codec ফোনে play হয় না (.ts/.mkv-এর কিছু codec)। Offline করে অন্য player-এ চালাতে পারো।");
+                @Override public void onIsPlayingChanged(boolean isPlaying) {
+                    playBtn.setText(isPlaying ? "⏸" : "▶");
+                }
+                @Override public void onVideoSizeChanged(VideoSize vs) {
+                    fitSurface(vs.width, vs.height);
+                }
+                @Override public void onPlayerError(PlaybackException error) {
+                    hideLoading();
+                    long pos = player != null ? player.getCurrentPosition() : 0;
+                    if (pos > 3000) pendingSeekMs = pos;
+                    boolean codec = error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED
+                            || error.errorCode == PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED
+                            || error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED
+                            || error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES
+                            || error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED;
+                    showError(codec
+                            ? "⚠️ এই file-এর codec এই ফোনে চালানো যাচ্ছে না।\nDownload করে অন্য player-এ চালাতে পারো।"
+                            : "⚠️ Play করতে সমস্যা হলো (network/buffer)।\nআবার চেষ্টা করো, বা পুরোটা download করে চালাও।");
                     playBtn.setText("▶");
                 }
-                return true;
             });
-            player.prepareAsync();
+            player.setMediaSource(source);
+            player.setPlayWhenReady(wantPlayWhenReady && !userPaused);
+            player.prepare();
+            showLoading("Buffering…\n" + cur.name);
             setStatus("Streaming শুরু হচ্ছে…");
         } catch (Exception e) {
             playerStarted = false;
-            setStatus("Play করা গেল না: " + e.getMessage());
+            hideLoading();
+            showError("⚠️ Play করা গেল না: " + e.getMessage());
         }
+    }
+
+    private String mimeHint() {
+        String n = cur.name == null ? "" : cur.name.toLowerCase(Locale.ROOT);
+        if (n.endsWith(".mkv")) return "video/x-matroska";
+        if (n.endsWith(".webm")) return "video/webm";
+        if (n.endsWith(".ts") || n.endsWith(".m2ts") || n.endsWith(".mts")) return "video/mp2t";
+        if (n.endsWith(".avi")) return "video/x-msvideo";
+        if (n.endsWith(".flv")) return "video/x-flv";
+        if (n.endsWith(".mov")) return "video/quicktime";
+        if (n.endsWith(".3gp")) return "video/3gpp";
+        if (n.endsWith(".mpg") || n.endsWith(".mpeg")) return "video/mpeg";
+        if (n.endsWith(".mp3")) return "audio/mpeg";
+        if (n.endsWith(".m4a") || n.endsWith(".aac")) return "audio/mp4";
+        if (n.endsWith(".ogg") || n.endsWith(".opus")) return "audio/ogg";
+        if (n.endsWith(".flac")) return "audio/flac";
+        if (n.endsWith(".wav")) return "audio/wav";
+        return "video".equals(cur.kind) ? "video/mp4" : "audio/mpeg";
+    }
+
+    /** Reads the TDLib file while it is still downloading: reports the
+     *  full size, blocks until requested bytes exist (buffering), so
+     *  extractors never see a truncated file. Seek = block until the
+     *  download prefix reaches the target. */
+    private class GrowingFileDataSource extends BaseDataSource {
+        private RandomAccessFile raf;
+        private long position;
+        private long bytesRemaining;
+        GrowingFileDataSource() { super(true); }
+        @Override public long open(DataSpec dataSpec) throws IOException {
+            transferInitializing(dataSpec);
+            if (localPath == null) throw new IOException("no local path yet");
+            raf = new RandomAccessFile(localPath, "r");
+            position = dataSpec.position;
+            long total = cur.size > 0 ? cur.size
+                    : Math.max(raf.length(), downloadedBytes);
+            bytesRemaining = dataSpec.length == C.LENGTH_UNSET
+                    ? Math.max(0, total - position)
+                    : Math.min(dataSpec.length, Math.max(0, total - position));
+            transferStarted(dataSpec);
+            return bytesRemaining;
+        }
+        @Override public int read(byte[] buffer, int offset, int length) throws IOException {
+            if (length == 0) return 0;
+            if (bytesRemaining == 0) return C.RESULT_END_OF_INPUT;
+            long lastSeen = downloadedBytes;
+            long lastProgressAt = System.currentTimeMillis();
+            while (true) {
+                if (sourceCancelled.get() || Thread.currentThread().isInterrupted())
+                    throw new IOException("cancelled");
+                long avail = downloadComplete
+                        ? Math.max(cur.size, raf.length())
+                        : downloadedBytes;
+                if (position < avail) {
+                    int toRead = (int) Math.min(Math.min(length, bytesRemaining),
+                            avail - position);
+                    raf.seek(position);
+                    int n = raf.read(buffer, offset, toRead);
+                    if (n > 0) {
+                        position += n;
+                        bytesRemaining -= n;
+                        bytesTransferred(n);
+                        return n;
+                    }
+                    if (downloadComplete) return C.RESULT_END_OF_INPUT;
+                } else if (downloadComplete) {
+                    return C.RESULT_END_OF_INPUT;
+                }
+                if (downloadedBytes != lastSeen) {
+                    lastSeen = downloadedBytes;
+                    lastProgressAt = System.currentTimeMillis();
+                } else if (System.currentTimeMillis() - lastProgressAt > 60000) {
+                    throw new IOException("download stalled");
+                }
+                try { Thread.sleep(120); }
+                catch (InterruptedException e) { throw new IOException("cancelled"); }
+            }
+        }
+        @Override public android.net.Uri getUri() {
+            return android.net.Uri.parse("nestnix://stream/" + (cur == null ? 0 : cur.fileId));
+        }
+        @Override public void close() throws IOException {
+            if (raf != null) { raf.close(); raf = null; }
+            transferEnded();
+        }
+    }
+
+    private void fitSurface(int vw, int vh) {
+        if (surfaceView == null || vw <= 0 || vh <= 0) return;
+        int sw = stage.getWidth(), sh = stage.getHeight();
+        if (sw == 0 || sh == 0) { handler.postDelayed(() -> fitSurface(vw, vh), 100); return; }
+        float scale = Math.min((float) sw / vw, (float) sh / vh);
+        FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(
+                Math.max(1, (int) (vw * scale)), Math.max(1, (int) (vh * scale)));
+        p.gravity = Gravity.CENTER;
+        surfaceView.setLayoutParams(p);
+    }
+
+    // ---------- Loading / error overlays (never a blank screen) ----------
+    private void showLoading(String text) {
+        runOnUiThread(() -> {
+            if (loadingOverlay == null) {
+                loadingOverlay = new LinearLayout(this);
+                loadingOverlay.setOrientation(LinearLayout.VERTICAL);
+                loadingOverlay.setGravity(Gravity.CENTER);
+                loadingOverlay.setPadding(dp(24), dp(24), dp(24), dp(24));
+                ProgressBar bar = new ProgressBar(this);
+                loadingOverlay.addView(bar);
+                loadingText = new TextView(this);
+                loadingText.setTextColor(FG);
+                loadingText.setTextSize(15);
+                loadingText.setGravity(Gravity.CENTER);
+                loadingText.setPadding(0, dp(14), 0, 0);
+                loadingOverlay.addView(loadingText);
+                stage.addView(loadingOverlay, new FrameLayout.LayoutParams(-1, -1));
+            }
+            loadingText.setText(Tr.t(this, text));
+            loadingOverlay.setVisibility(View.VISIBLE);
+            loadingOverlay.bringToFront();
+        });
+    }
+    private void hideLoading() {
+        runOnUiThread(() -> {
+            if (loadingOverlay != null) loadingOverlay.setVisibility(View.GONE);
+        });
+    }
+    private void showError(String msg) {
+        runOnUiThread(() -> {
+            hideLoading();
+            if (errorOverlay != null) stage.removeView(errorOverlay);
+            errorOverlay = new LinearLayout(this);
+            errorOverlay.setOrientation(LinearLayout.VERTICAL);
+            errorOverlay.setGravity(Gravity.CENTER);
+            errorOverlay.setPadding(dp(28), dp(24), dp(28), dp(24));
+            TextView t = new TextView(this);
+            t.setText(Tr.t(this, msg));
+            t.setTextColor(FG);
+            t.setTextSize(16);
+            t.setGravity(Gravity.CENTER);
+            errorOverlay.addView(t);
+            errorOverlay.addView(overlayBtn("🔄 আবার চেষ্টা করো", v -> retryPlayer()));
+            errorOverlay.addView(overlayBtn("⬇ পুরোটা download করে চালাও", v -> downloadThenPlay()));
+            errorOverlay.addView(overlayBtn("↗ অন্য player-এ খোলো", v -> openExternal()));
+            stage.addView(errorOverlay, new FrameLayout.LayoutParams(-1, -1));
+            errorOverlay.bringToFront();
+            setStatus("");
+        });
+    }
+    private TextView overlayBtn(String label, View.OnClickListener l) {
+        TextView b = new TextView(this);
+        b.setText(Tr.t(this, label));
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(16);
+        b.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(dp(20), dp(13), dp(20), dp(13));
+        android.graphics.drawable.GradientDrawable bg =
+                new android.graphics.drawable.GradientDrawable();
+        bg.setColor(ACCENT);
+        bg.setCornerRadius(dp(999));
+        b.setBackground(bg);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
+        p.setMargins(0, dp(14), 0, 0);
+        b.setLayoutParams(p);
+        b.setOnClickListener(l);
+        return b;
+    }
+    private void hideError() {
+        runOnUiThread(() -> {
+            if (errorOverlay != null) errorOverlay.setVisibility(View.GONE);
+        });
+    }
+    private void retryPlayer() {
+        hideError();
+        releasePlayerOnly();
+        playerStarted = false;
+        playerPrepared = false;
+        userPaused = false;
+        startDownload();
+        maybeStartPlayer();
+    }
+    private void downloadThenPlay() {
+        hideError();
+        if (downloadComplete) { retryPlayer(); return; }
+        showLoading("Download হচ্ছে… "
+                + (cur.size > 0 ? (downloadedBytes * 100 / cur.size) + "%" : "")
+                + "\n" + cur.name);
+        setStatus("⬇ পুরোটা download হচ্ছে, শেষ হলেই চলবে");
+        startDownload();
+        handler.post(new Runnable() {
+            @Override public void run() {
+                if (downloadComplete) { retryPlayer(); return; }
+                showLoading("Download হচ্ছে… "
+                        + (cur.size > 0 ? (downloadedBytes * 100 / cur.size) + "%" : "")
+                        + "\n" + cur.name);
+                handler.postDelayed(this, 700);
+            }
+        });
+    }
+    private void openExternal() {
+        if (!downloadComplete || localPath == null) {
+            Toast.makeText(this, Tr.t(this,
+                    "আগে পুরোটা download হতে দাও, তারপর অন্য player-এ খুলবে"),
+                    Toast.LENGTH_LONG).show();
+            downloadThenPlay();
+            return;
+        }
+        new Thread(() -> {
+            try {
+                File dir = new File(getCacheDir(), "share");
+                //noinspection ResultOfMethodCallIgnored
+                dir.mkdirs();
+                String safe = cur.name == null ? "file"
+                        : cur.name.replaceAll("[^A-Za-z0-9._-]", "_");
+                File dest = new File(dir, safe);
+                try (InputStream in = new FileInputStream(localPath);
+                     OutputStream out = new FileOutputStream(dest)) {
+                    byte[] buf = new byte[65536]; int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                }
+                android.net.Uri uri = android.net.Uri.parse(
+                        "content://com.eshan.nestnix.share/" + safe);
+                Intent i = new Intent(Intent.ACTION_VIEW);
+                i.setDataAndType(uri, mimeHint());
+                i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                runOnUiThread(() -> {
+                    try { startActivity(i); }
+                    catch (Exception e) {
+                        Toast.makeText(this, Tr.t(this,
+                                "ফোনে অন্য player পাওয়া গেল না"),
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(this,
+                        "খোলা গেল না: " + e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        }).start();
     }
 
     private final Runnable tick = new Runnable() {
         @Override public void run() {
             if (player != null && playerPrepared) {
                 try {
-                    int dur = player.getDuration();
-                    int pos = player.getCurrentPosition();
+                    long dur = player.getDuration();
+                    long pos = player.getCurrentPosition();
                     if (dur > 0) {
-                        seekBar.setProgress(pos * 1000 / dur);
-                        timeView.setText(fmtTime(pos) + " / " + fmtTime(dur));
+                        seekBar.setProgress((int) (pos * 1000 / dur));
+                        long buffered = player.getBufferedPosition();
+                        int dl = cur.size > 0
+                                ? (int) Math.min(1000, downloadedBytes * 1000 / cur.size) : 0;
+                        seekBar.setSecondaryProgress(Math.max(dl,
+                                (int) Math.min(1000, buffered * 1000 / dur)));
+                        timeView.setText(fmtTime((int) pos) + " / " + fmtTime((int) dur));
                     }
                     playBtn.setText(player.isPlaying() ? "⏸" : "▶");
                     saveResume();
@@ -669,7 +988,9 @@ public class MediaActivity extends Activity {
     private void togglePlay() {
         if (player == null || !playerPrepared) {
             userPaused = false;
-            maybeStartPlayer();
+            wantPlayWhenReady = true;
+            if (player != null) player.setPlayWhenReady(true);
+            else maybeStartPlayer();
             return;
         }
         if (player.isPlaying()) {
@@ -677,7 +998,7 @@ public class MediaActivity extends Activity {
             userPaused = true;
             playBtn.setText("▶");
         } else {
-            player.start();
+            player.play();
             userPaused = false;
             playBtn.setText("⏸");
             handler.post(tick);
@@ -686,32 +1007,30 @@ public class MediaActivity extends Activity {
 
     private void seekToFraction(float frac) {
         if (player == null || !playerPrepared) return;
-        int dur = player.getDuration();
+        long dur = player.getDuration();
         if (dur <= 0) return;
-        long target = (long) (frac * dur);
-        if (!downloadComplete && cur.size > 0) {
-            long maxSeek = (long) ((double) downloadedBytes / cur.size * dur) - 2000;
-            if (target > maxSeek) {
-                target = Math.max(0, maxSeek);
-                Toast.makeText(this, Tr.t(this, "ওই অংশটা এখনো buffer হয়নি"), Toast.LENGTH_SHORT).show();
-            }
-        }
-        player.seekTo((int) target);
+        // Any position is allowed: the DataSource buffers until TDLib
+        // has downloaded that part. Boost download priority on seek.
+        if (!downloadComplete && cur.fileId != 0)
+            TdClient.send(new TdApi.DownloadFile(cur.fileId, 32, 0, 0, false), r -> {});
+        player.seekTo((long) (frac * dur));
+        if (!downloadComplete) setStatus("Buffering…");
     }
 
     private void applySpeed() {
-        if (player != null && playerPrepared) {
-            try { player.setPlaybackParams(player.getPlaybackParams().setSpeed(speed)); }
-            catch (Exception ignored) {}
+        if (player != null) {
+            try { player.setPlaybackSpeed(speed); } catch (Exception ignored) {}
         }
     }
 
     private void releasePlayerOnly() {
         handler.removeCallbacks(tick);
+        sourceCancelled.set(true);
         if (player != null) {
             try { player.release(); } catch (Exception ignored) {}
             player = null;
         }
+        sourceCancelled.set(false);
     }
 
     private void releasePlayer() {

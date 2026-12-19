@@ -54,3 +54,11 @@ Repo root-এর `switch.json` দিয়ে সব installed copy একস�
 GitHub Actions (`.github/workflows/build-apk.yml`) release APK বানিয়ে repo root-এ `Nestnix.apk` commit করে, যাতে raw link-এ এক ক্লিকে download হয়। Signing key permanent (`keystore/release.p12.b64`), password শুধু GitHub Actions secret-এ (`KEYSTORE_PASSWORD`) — তাই update পুরনোটার উপরেই install হয়।
 
 TDLib: `io.github.tdlib-android:core` (Boost Software License 1.0). Nestnix-এর নিজের code original।
+
+## Video playback (v1.9.0) / Credits
+
+সব ধরনের video (mp4, mkv, webm, mov, ts/m2ts, avi, flv, wmv, 3gp, mpg/mpeg; HEVC/H.265, VP9, AV1; AC3/DTS/Opus audio track) app-এর ভেতরেই online stream হয়ে autoplay হয় — format বাছতে হয় না।
+
+- [AndroidX Media3 ExoPlayer](https://github.com/androidx/media) — Apache License 2.0
+- [NextLib Media3 FFmpeg extension](https://github.com/anilbeesetti/nextlib) — GNU GPL v3.0 (FFmpeg software decoding for codecs the phone lacks)
+- [TDLib](https://github.com/tdlib/td) — Boost Software License 1.0

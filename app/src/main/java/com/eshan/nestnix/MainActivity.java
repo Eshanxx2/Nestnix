@@ -31,6 +31,7 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
@@ -445,6 +446,11 @@ public class MainActivity extends Activity {
         root.addView(h);
         LinearLayout c = card(CARD_BG);
         c.addView(tv(title, 21, INK, true));
+        if (title.contains("মুহূর্ত") || title.contains("Connecting")) {
+            ProgressBar bar = new ProgressBar(this);
+            bar.setLayoutParams(lp(-2, -2, 10, 4));
+            c.addView(bar);
+        }
         if (sub != null) {
             TextView s = tv(sub, 14, MUTED, false);
             s.setLayoutParams(lp(-1, -2, 6, 6));
