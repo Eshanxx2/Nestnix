@@ -615,6 +615,10 @@ public final class AutoBackup {
                                      SendTracker tracker) {
         File tmp = null;
         long tempId = 0;
+        Transfers.Entry te = Transfers.add(it.name, "backup", it.size);
+        te.onPause = () -> { requestCancel(); te.state = Transfers.PAUSED; };
+        te.onCancel = () -> { requestCancel();
+                Transfers.finish(te, Transfers.CANCELLED); };
         try {
             tmp = copyToCache(ctx, it);
             TdApi.InputMessageContent content = new TdApi.InputMessageDocument(
@@ -626,7 +630,12 @@ public final class AutoBackup {
             if (!(r instanceof TdApi.Message)) return errorOf(r);
             TdApi.Message msg = (TdApi.Message) r;
             tempId = msg.id;
-            if (msg.sendingState == null) return ""; // already sent
+            if (msg.content instanceof TdApi.MessageDocument)
+                te.fileId = ((TdApi.MessageDocument) msg.content).document.document.id;
+            if (msg.sendingState == null) {
+                Transfers.finish(te, Transfers.DONE);
+                return ""; // already sent
+            }
             if (msg.sendingState instanceof TdApi.MessageSendingStateFailed) {
                 TdApi.Error e = ((TdApi.MessageSendingStateFailed) msg.sendingState).error;
                 return e != null && e.message != null ? e.message : "send failed";
@@ -636,7 +645,27 @@ public final class AutoBackup {
             long timeout = Math.min(TimeUnit.HOURS.toMillis(4),
                     TimeUnit.MINUTES.toMillis(30) + it.size / (50L * 1024 * 1024)
                             * TimeUnit.MINUTES.toMillis(1));
+            Thread poller = new Thread(() -> {
+                while (te.state == Transfers.ACTIVE) {
+                    try { Thread.sleep(800); } catch (Exception e) { return; }
+                    if (te.fileId == 0) continue;
+                    TdClient.send(new TdApi.GetFile(te.fileId), fr -> {
+                        if (fr instanceof TdApi.File
+                                && ((TdApi.File) fr).remote != null)
+                            Transfers.progress(te,
+                                    ((TdApi.File) fr).remote.uploadedSize);
+                    });
+                }
+            });
+            poller.setDaemon(true);
+            poller.start();
             String result = tracker.awaitResult(ctx, tempId, timeout);
+            if (result != null && result.isEmpty())
+                Transfers.finish(te, Transfers.DONE);
+            else if (te.state == Transfers.ACTIVE)
+                Transfers.finish(te, "cancelled".equals(result)
+                        || "wifi-lost".equals(result)
+                        ? Transfers.PAUSED : Transfers.FAILED);
             if (result == null) {
                 // Cancelled / Wi-Fi lost / timed out: best-effort delete of the
                 // still-sending message so it does not finish later unmarked

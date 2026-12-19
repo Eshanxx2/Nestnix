@@ -202,7 +202,7 @@ public class MediaActivity extends Activity {
 
     private TextView btn(String s, int sp) {
         TextView t = new TextView(this);
-        t.setText(s);
+        t.setText(Tr.t(this, s));
         t.setTextColor(FG);
         t.setTextSize(sp);
         t.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
@@ -257,7 +257,7 @@ public class MediaActivity extends Activity {
     private void step(int dir) {
         int next = index + dir;
         if (next < 0 || next >= playlist.size()) {
-            Toast.makeText(this, dir > 0 ? "শেষ file" : "প্রথম file",
+            Toast.makeText(this, Tr.t(this, dir > 0 ? "শেষ file" : "প্রথম file"),
                     Toast.LENGTH_SHORT).show();
             return;
         }
@@ -569,7 +569,7 @@ public class MediaActivity extends Activity {
         icon.setGravity(Gravity.CENTER);
         box.addView(icon);
         TextView msg = new TextView(this);
-        msg.setText("এই file-টার preview হয় না।\nLong-press করে Offline করে রাখো,\nবা Save to phone দিয়ে বাইরে নাও।");
+        msg.setText(Tr.t(this, "এই file-টার preview হয় না।\nLong-press করে Offline করে রাখো,\nবা Save to phone দিয়ে বাইরে নাও।"));
         msg.setTextColor(DIM);
         msg.setTextSize(15);
         msg.setGravity(Gravity.CENTER);
@@ -693,7 +693,7 @@ public class MediaActivity extends Activity {
             long maxSeek = (long) ((double) downloadedBytes / cur.size * dur) - 2000;
             if (target > maxSeek) {
                 target = Math.max(0, maxSeek);
-                Toast.makeText(this, "ওই অংশটা এখনো buffer হয়নি", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, Tr.t(this, "ওই অংশটা এখনো buffer হয়নি"), Toast.LENGTH_SHORT).show();
             }
         }
         player.seekTo((int) target);
@@ -750,7 +750,7 @@ public class MediaActivity extends Activity {
         } catch (Exception ignored) {}
     }
 
-    private void setStatus(String s) { statusView.setText(s); }
+    private void setStatus(String s) { statusView.setText(Tr.t(this, s)); }
 
     @Override protected void onPause() {
         super.onPause();

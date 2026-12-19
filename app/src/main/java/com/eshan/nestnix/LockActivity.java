@@ -66,6 +66,7 @@ public class LockActivity extends Activity {
         StringBuilder salt = new StringBuilder();
         for (byte x : s) salt.append(String.format(Locale.US, "%02x", x));
         prefs(c).edit().putString("applock_hash", salt + ":" + hash(salt.toString(), pin))
+                .putInt("applock_len", pin.length())
                 .putBoolean("applock_on", true).apply();
     }
     public static boolean matches(Context c, String pin) {
@@ -162,7 +163,7 @@ public class LockActivity extends Activity {
 
     private TextView tv(String s, int sp, int color, boolean bold) {
         TextView t = new TextView(this);
-        t.setText(s); t.setTextSize(sp); t.setTextColor(color);
+        t.setText(Tr.t(this, s)); t.setTextSize(sp); t.setTextColor(color);
         if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
         t.setGravity(Gravity.CENTER);
         return t;
@@ -205,26 +206,41 @@ public class LockActivity extends Activity {
         for (int i = 0; i < entered.length(); i++) sb.append("● ");
         dots.setText(sb.length() == 0 ? "○ ○ ○ ○" : sb.toString().trim());
     }
+    private int wrongCheckToken = 0;
     private void onKey(String k) {
         if ("✓".equals(k)) {
             if (matches(this, entered)) unlock(); else wrongPin();
             return;
         }
         if ("⌫".equals(k)) {
+            wrongCheckToken++;
             if (!entered.isEmpty()) entered = entered.substring(0, entered.length() - 1);
             updateDots();
             return;
         }
         if (entered.length() < 6) entered += k;
         updateDots();
+        int pinLen = prefs(this).getInt("applock_len", 0);
         if (entered.length() >= 4 && matches(this, entered)) {
+            // Remember length for legacy PINs so wrong PINs fail fast.
+            prefs(this).edit().putInt("applock_len", entered.length()).apply();
             unlock();
-        } else if (entered.length() == 6 || (entered.length() >= 4 && !pinCouldMatch())) {
+        } else if (pinLen > 0 && entered.length() >= pinLen) {
+            // Known PIN length (e.g. 4): wrong PIN opens calculator at once.
             wrongPin();
+        } else if (entered.length() == 6) {
+            wrongPin();
+        } else if (pinLen == 0 && entered.length() == 4) {
+            // Legacy PIN of unknown length: brief grace for 5th/6th digit,
+            // then a 4-digit wrong PIN opens the calculator.
+            final int token = ++wrongCheckToken;
+            final String snapshot = entered;
+            new android.os.Handler(getMainLooper()).postDelayed(() -> {
+                if (token == wrongCheckToken && snapshot.equals(entered)
+                        && !matches(this, entered)) wrongPin();
+            }, 900);
         }
     }
-    /** PIN length unknown (4–6): only fail early when 6 digits entered. */
-    private boolean pinCouldMatch() { return entered.length() < 6; }
     private void wrongPin() {
         if (prefs(this).getBoolean("applock_photo", false)) capturePhoto(this);
         entered = "";

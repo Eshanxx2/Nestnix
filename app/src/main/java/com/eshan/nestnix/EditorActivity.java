@@ -61,13 +61,13 @@ public class EditorActivity extends Activity {
         root.addView(row3);
         setContentView(root);
         if (bmp == null) {
-            Toast.makeText(this, "ছবি খোলা গেল না", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, Tr.t(this, "ছবি খোলা গেল না"), Toast.LENGTH_LONG).show();
             finish();
         }
     }
     private TextView btn(String s, android.view.View.OnClickListener l) {
         TextView t = new TextView(this);
-        t.setText(s); t.setTextColor(Color.WHITE); t.setTextSize(16);
+        t.setText(Tr.t(this, s)); t.setTextColor(Color.WHITE); t.setTextSize(16);
         t.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         t.setGravity(Gravity.CENTER);
         t.setPadding(dp(8), dp(16), dp(8), dp(16));
