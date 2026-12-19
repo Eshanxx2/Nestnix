@@ -7,6 +7,8 @@ import android.content.ContentValues;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -23,6 +25,8 @@ import android.text.style.ForegroundColorSpan;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Switch;
@@ -112,13 +116,17 @@ public class MainActivity extends Activity {
     static class Item {
         long messageId; int fileId; String name; long size; int date;
         String kind; String emoji; long chatId; String folderTitle;
+        int thumbFileId; byte[] miniThumb; String mime; int duration;
     }
     private final List<Folder> folders = new ArrayList<>();
     private Folder currentFolder;
     private final List<Item> items = new ArrayList<>();      // current view
     private final List<Item> allItems = new ArrayList<>();   // across folders (loaded)
     private boolean statsLoaded = false;
-    private final Set<Integer> downloading = new HashSet<>();
+    private final Set<Integer> downloading = new HashSet<>(); // export-to-Downloads
+    private final java.util.Map<Integer, Item> offlineDownloading = new java.util.HashMap<>();
+    private final java.util.Map<Integer, ImageView> thumbWaiters = new java.util.HashMap<>();
+    private final java.util.Map<Integer, Bitmap> thumbCache = new java.util.HashMap<>();
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -180,6 +188,7 @@ public class MainActivity extends Activity {
         bar.addView(navItem("🏠", "Home", v -> { if (ready) showHome(); }));
         bar.addView(navItem("📚", "Library", v -> { if (ready) showLibrary("media", "🖼️ Photos & videos", ""); }));
         bar.addView(navItem("⬆", "Upload", v -> { if (ready) uploadFromHome(); }));
+        bar.addView(navItem("⬇", "Offline", v -> { if (ready) showOffline(); }));
         bar.addView(navItem("⚙️", "Settings", v -> { if (ready) renderSettings(); }));
     }
     private TextView navItem(String emoji, String label, View.OnClickListener l) {
@@ -646,7 +655,7 @@ public class MainActivity extends Activity {
                 Item it = recent.get(i);
                 rec.addView(libraryRow(it.emoji, it.name,
                         humanSize(it.size) + " • 📁 " + it.folderTitle,
-                        v -> download(it)));
+                        v -> openItem(it, recent)));
                 if (i < n - 1) rec.addView(divider());
             }
             root.addView(rec);
@@ -668,6 +677,12 @@ public class MainActivity extends Activity {
         lib.addView(divider());
         lib.addView(libraryRow("⭐", "Starred", "file-এ long-press করে star দাও",
                 v -> showLibrary("starred", "⭐ Starred", "")));
+        lib.addView(divider());
+        java.util.List<OfflineStore.Entry> off = OfflineStore.list(this);
+        lib.addView(libraryRow("⬇", "Offline files",
+                off.size() + " files • " + humanSize(OfflineStore.totalSize(this))
+                        + " • শুধু app-এর ভেতরে, gallery-তে নেই",
+                v -> showOffline()));
         root.addView(lib);
 
         // Private vault row
@@ -998,7 +1013,7 @@ public class MainActivity extends Activity {
         root.addView(autoBackupCard());
         startSettingsPoller();
         LinearLayout about = card(CARD_BG);
-        about.addView(tv("🪺 Nestnix 1.5.0", 17, INK, true));
+        about.addView(tv("🪺 Nestnix 1.6.0", 17, INK, true));
         about.addView(tv("তোমার নিজের Telegram cloud — প্রতিটা folder তোমার private channel।"
                 + " Vault PIN শুধু app-এর ভেতরটা lock করে।", 13, MUTED, false));
         root.addView(about);
@@ -1346,7 +1361,7 @@ public class MainActivity extends Activity {
                 }
                 long total = 0; for (Item it : items) total += it.size;
                 setStatus(items.size() + " files • মোট " + humanSize(total)
-                        + " • file-এ চাপ দিলে download, long-press = ⭐");
+                        + " • tap = preview/play, long-press = offline/star");
             } else if (r instanceof TdApi.Error) {
                 setStatus("Error: " + ((TdApi.Error) r).message);
             }
@@ -1385,23 +1400,46 @@ public class MainActivity extends Activity {
         if (c instanceof TdApi.MessageDocument) {
             TdApi.Document d = ((TdApi.MessageDocument) c).document;
             it.fileId = d.document.id; it.size = d.document.size;
-            it.name = d.fileName; it.kind = "doc"; it.emoji = "📄";
+            it.name = d.fileName; it.mime = d.mimeType;
+            // Auto Backup uploads media as documents — classify by mime so
+            // they preview/stream like native photos/videos/audio.
+            if (it.mime != null && it.mime.startsWith("image/")) { it.kind = "photo"; it.emoji = "🖼️"; }
+            else if (it.mime != null && it.mime.startsWith("video/")) { it.kind = "video"; it.emoji = "🎬"; }
+            else if (it.mime != null && it.mime.startsWith("audio/")) { it.kind = "audio"; it.emoji = "🎵"; }
+            else { it.kind = "doc"; it.emoji = "📄"; }
+            if (d.thumbnail != null && d.thumbnail.file != null)
+                it.thumbFileId = d.thumbnail.file.id;
+            if (d.minithumbnail != null) it.miniThumb = d.minithumbnail.data;
         } else if (c instanceof TdApi.MessagePhoto) {
-            TdApi.PhotoSize[] sizes = ((TdApi.MessagePhoto) c).photo.sizes;
+            TdApi.Photo photo = ((TdApi.MessagePhoto) c).photo;
+            TdApi.PhotoSize[] sizes = photo.sizes;
             if (sizes.length == 0) return null;
             TdApi.PhotoSize best = sizes[sizes.length - 1];
             it.fileId = best.photo.id; it.size = best.photo.size;
             it.name = "photo_" + m.id + ".jpg"; it.kind = "photo"; it.emoji = "🖼️";
+            it.mime = "image/jpeg";
+            for (TdApi.PhotoSize ps : sizes)
+                if (ps.width <= 320) it.thumbFileId = ps.photo.id;
+            if (photo.minithumbnail != null) it.miniThumb = photo.minithumbnail.data;
         } else if (c instanceof TdApi.MessageVideo) {
             TdApi.Video v = ((TdApi.MessageVideo) c).video;
             it.fileId = v.video.id; it.size = v.video.size;
             it.name = (v.fileName == null || v.fileName.isEmpty())
                     ? "video_" + m.id + ".mp4" : v.fileName;
-            it.kind = "video"; it.emoji = "🎬";
+            it.kind = "video"; it.emoji = "🎬"; it.mime = v.mimeType;
+            it.duration = v.duration;
+            if (v.thumbnail != null && v.thumbnail.file != null)
+                it.thumbFileId = v.thumbnail.file.id;
+            if (v.minithumbnail != null) it.miniThumb = v.minithumbnail.data;
         } else if (c instanceof TdApi.MessageAudio) {
             TdApi.Audio a = ((TdApi.MessageAudio) c).audio;
             it.fileId = a.audio.id; it.size = a.audio.size;
             it.name = a.fileName; it.kind = "audio"; it.emoji = "🎵";
+            it.mime = a.mimeType; it.duration = a.duration;
+            if (a.albumCoverThumbnail != null && a.albumCoverThumbnail.file != null)
+                it.thumbFileId = a.albumCoverThumbnail.file.id;
+            if (a.albumCoverMinithumbnail != null)
+                it.miniThumb = a.albumCoverMinithumbnail.data;
         } else return null;
         if (it.name == null || it.name.isEmpty()) it.name = "file_" + m.id;
         return it;
@@ -1423,10 +1461,7 @@ public class MainActivity extends Activity {
                 row.setTag("item");
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setGravity(Gravity.CENTER_VERTICAL);
-                TextView chip = tv(it.emoji, 20, INK, false);
-                chip.setBackground(rounded(CHIP_BG, 16));
-                chip.setPadding(dp(12), dp(10), dp(12), dp(10));
-                row.addView(chip);
+                row.addView(thumbView(it));
                 LinearLayout t = new LinearLayout(this);
                 t.setOrientation(LinearLayout.VERTICAL);
                 t.setPadding(dp(14), 0, 0, 0);
@@ -1435,14 +1470,20 @@ public class MainActivity extends Activity {
                         + it.name, 15, INK, true);
                 name.setMaxLines(2);
                 t.addView(name);
+                boolean isOffline = OfflineStore.get(this,
+                        OfflineStore.key(it.chatId, it.messageId)) != null;
                 t.addView(tv(humanSize(it.size) + " • "
                         + fmt.format(new Date(it.date * 1000L))
+                        + (it.duration > 0 ? " • ▶ " + (it.duration / 60) + ":"
+                                + String.format(Locale.US, "%02d", it.duration % 60) : "")
+                        + (isOffline ? " • ⬇ Offline" : "")
                         + ("library".equals(screen) ? " • 📁 " + it.folderTitle : ""),
-                        12, MUTED, false));
+                        12, isOffline ? GREEN : MUTED, false));
                 row.addView(t);
-                row.addView(tv("⬇", 20, BLUE, true));
-                row.setOnClickListener(v -> download(it));
-                row.setOnLongClickListener(v -> { toggleStar(it); return true; });
+                row.addView(tv("video".equals(it.kind) || "audio".equals(it.kind)
+                        ? "▶" : "›", 20, BLUE, true));
+                row.setOnClickListener(v -> openItem(it, items));
+                row.setOnLongClickListener(v -> { itemMenu(it); return true; });
                 if (gridView()) {
                     row.setOrientation(LinearLayout.VERTICAL);
                     row.setGravity(Gravity.START);
@@ -1550,7 +1591,235 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
         return "file_" + System.currentTimeMillis();
     }
-    private void download(Item it) {
+    // ---------- Preview / streaming / offline ----------
+    /** Tap: online preview (photo/doc) or streaming (video/audio) inside
+     *  the app; uses the offline copy when one exists. */
+    private void openItem(Item it, List<Item> context) {
+        List<MediaActivity.Entry> playlist = new ArrayList<>();
+        int start = 0;
+        if ("photo".equals(it.kind)) {
+            for (Item p : context) {
+                if (!"photo".equals(p.kind)) continue;
+                if (p.messageId == it.messageId && p.chatId == it.chatId)
+                    start = playlist.size();
+                playlist.add(entryOf(p));
+            }
+        } else {
+            playlist.add(entryOf(it));
+        }
+        MediaActivity.playlist = playlist;
+        MediaActivity.startIndex = start;
+        Intent i = new Intent(this, MediaActivity.class);
+        i.putExtra("fileId", it.fileId);
+        i.putExtra("name", it.name);
+        i.putExtra("kind", it.kind);
+        i.putExtra("size", it.size);
+        startActivity(i);
+    }
+    private MediaActivity.Entry entryOf(Item it) {
+        OfflineStore.Entry off = OfflineStore.get(this,
+                OfflineStore.key(it.chatId, it.messageId));
+        String local = off == null ? null
+                : OfflineStore.fileOf(this, off).getAbsolutePath();
+        return new MediaActivity.Entry(it.fileId, it.name, it.kind, it.size,
+                local, it.miniThumb);
+    }
+    private void itemMenu(Item it) {
+        String key = OfflineStore.key(it.chatId, it.messageId);
+        boolean isOffline = OfflineStore.get(this, key) != null;
+        boolean starred = store.prefs().getStringSet("starred", new HashSet<>())
+                .contains(String.valueOf(it.messageId));
+        String[] options = {
+                ("video".equals(it.kind) || "audio".equals(it.kind))
+                        ? "▶  Play (streaming)" : "👁  Preview",
+                isOffline ? "🗑  Remove offline copy"
+                        : "⬇  Make offline (শুধু app-এর ভেতরে)",
+                "💾  Save to phone (Downloads — gallery-তে দেখা যাবে)",
+                starred ? "⭐  Star সরাও" : "⭐  Star দাও"};
+        new AlertDialog.Builder(this).setTitle(it.name)
+                .setItems(options, (d, w) -> {
+                    if (w == 0) openItem(it, items);
+                    else if (w == 1) {
+                        if (isOffline) {
+                            OfflineStore.remove(this, key);
+                            toast("Offline copy মুছে গেছে");
+                            renderItems("");
+                        } else makeOffline(it);
+                    }
+                    else if (w == 2) exportToDownloads(it);
+                    else toggleStar(it);
+                }).show();
+    }
+    /** Download into app-private storage only — never gallery/Downloads. */
+    private void makeOffline(Item it) {
+        if (offlineDownloading.containsKey(it.fileId)) {
+            toast("Offline download চলছেই…");
+            return;
+        }
+        offlineDownloading.put(it.fileId, it);
+        setStatus("⬇ Offline হচ্ছে: " + it.name);
+        send(new TdApi.DownloadFile(it.fileId, 16, 0, 0, false), r -> {
+            if (r instanceof TdApi.File) {
+                TdApi.File f = (TdApi.File) r;
+                if (f.local != null && f.local.isDownloadingCompleted)
+                    finishOffline(it, f.local.path);
+            } else if (r instanceof TdApi.Error) {
+                offlineDownloading.remove(it.fileId);
+                setStatus("Offline error: " + ((TdApi.Error) r).message);
+            }
+        });
+    }
+    private void finishOffline(Item it, String tdPath) {
+        offlineDownloading.remove(it.fileId);
+        new Thread(() -> {
+            try {
+                String key = OfflineStore.key(it.chatId, it.messageId);
+                String localName = OfflineStore.localNameFor(key, it.name);
+                File dest = new File(OfflineStore.dir(this), localName);
+                try (InputStream in = new FileInputStream(tdPath);
+                     OutputStream out = new FileOutputStream(dest)) {
+                    byte[] buf = new byte[65536]; int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                }
+                OfflineStore.Entry e = new OfflineStore.Entry();
+                e.key = key; e.name = it.name; e.kind = it.kind;
+                e.size = dest.length(); e.date = it.date;
+                e.folderTitle = it.folderTitle; e.localName = localName;
+                OfflineStore.put(this, e);
+                setStatus("✅ Offline হয়ে গেছে: " + it.name
+                        + " (শুধু app-এর ভেতরে)");
+                toast("⬇ Offline ready — gallery-তে যাবে না");
+                runOnUiThread(() -> renderItems(""));
+            } catch (Exception e) {
+                setStatus("Offline save failed: " + e.getMessage());
+            }
+        }).start();
+    }
+    private void showOffline() {
+        screen = "offline";
+        showNav(true);
+        root.removeAllViews();
+        root.addView(badge("⬇  Offline"));
+        List<OfflineStore.Entry> entries = OfflineStore.list(this);
+        root.addView(heading("Offline files\n",
+                entries.size() + " files • " + humanSize(OfflineStore.totalSize(this)), GREEN));
+        root.addView(tv("এগুলো শুধু Nestnix-এর ভেতরেই থাকে — ফোনের gallery বা "
+                + "অন্য app-এ দেখা যায় না। Internet ছাড়াই চলবে।", 13, MUTED, false));
+        root.addView(statusView());
+        if (entries.isEmpty()) {
+            LinearLayout empty = card(CARD_BG);
+            empty.addView(tv("এখনো offline file নেই।", 15, INK, true));
+            empty.addView(tv("যেকোনো file-এ long-press করে “Make offline” দাও।",
+                    13, MUTED, false));
+            root.addView(empty);
+        }
+        for (OfflineStore.Entry e : entries) {
+            LinearLayout row = card(CARD_BG);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            String emoji = "photo".equals(e.kind) ? "🖼️" : "video".equals(e.kind)
+                    ? "🎬" : "audio".equals(e.kind) ? "🎵" : "📄";
+            TextView chip = tv(emoji, 20, INK, false);
+            chip.setBackground(rounded(CHIP_BG, 16));
+            chip.setPadding(dp(12), dp(10), dp(12), dp(10));
+            row.addView(chip);
+            LinearLayout t = new LinearLayout(this);
+            t.setOrientation(LinearLayout.VERTICAL);
+            t.setPadding(dp(14), 0, 0, 0);
+            t.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+            TextView name = tv(e.name, 15, INK, true);
+            name.setMaxLines(2);
+            t.addView(name);
+            t.addView(tv(humanSize(e.size) + " • 📁 " + e.folderTitle, 12, MUTED, false));
+            row.addView(t);
+            TextView del = tv("🗑", 18, MUTED, false);
+            del.setPadding(dp(10), dp(8), dp(4), dp(8));
+            del.setOnClickListener(v -> {
+                OfflineStore.remove(this, e.key);
+                toast("Offline copy মুছে গেছে");
+                showOffline();
+            });
+            row.addView(del);
+            row.setOnClickListener(v -> {
+                List<MediaActivity.Entry> playlist = new ArrayList<>();
+                int start = 0;
+                if ("photo".equals(e.kind)) {
+                    for (OfflineStore.Entry p : entries) {
+                        if (!"photo".equals(p.kind)) continue;
+                        if (p.key.equals(e.key)) start = playlist.size();
+                        playlist.add(new MediaActivity.Entry(0, p.name, p.kind, p.size,
+                                OfflineStore.fileOf(this, p).getAbsolutePath(), null));
+                    }
+                } else {
+                    playlist.add(new MediaActivity.Entry(0, e.name, e.kind, e.size,
+                            OfflineStore.fileOf(this, e).getAbsolutePath(), null));
+                }
+                MediaActivity.playlist = playlist;
+                MediaActivity.startIndex = start;
+                startActivity(new Intent(this, MediaActivity.class));
+            });
+            root.addView(row);
+        }
+        if (!entries.isEmpty())
+            root.addView(pillBtn("🗑  সব offline মুছো", CHIP_BG, MUTED, v ->
+                    new AlertDialog.Builder(this).setTitle("সব offline মুছবে?")
+                            .setMessage("শুধু ফোনের offline copy মুছবে, cloud-এর file থাকবে।")
+                            .setPositiveButton("মুছো", (d, w) -> {
+                                OfflineStore.clearAll(this);
+                                showOffline();
+                            })
+                            .setNegativeButton("Cancel", null).show()));
+        root.addView(pillBtn("⬅  Back to Home", CARD_BG, INK, v -> showHome()));
+    }
+    /** Row thumbnail: minithumbnail instantly, real thumbnail downloaded
+     *  into TDLib's private dir and cached in memory. */
+    private View thumbView(Item it) {
+        FrameLayout box = new FrameLayout(this);
+        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(dp(56), dp(56));
+        box.setLayoutParams(bp);
+        ImageView iv = new ImageView(this);
+        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        iv.setBackground(rounded(CHIP_BG, 14));
+        iv.setLayoutParams(new FrameLayout.LayoutParams(-1, -1));
+        box.addView(iv);
+        TextView play = tv("video".equals(it.kind) ? "▶" : it.emoji,
+                "video".equals(it.kind) ? 16 : 20, Color.WHITE, true);
+        play.setGravity(Gravity.CENTER);
+        play.setShadowLayer(6, 0, 1, Color.BLACK);
+        play.setLayoutParams(new FrameLayout.LayoutParams(-1, -1));
+        box.addView(play);
+        Bitmap cached = thumbCache.get(it.thumbFileId);
+        if (cached != null) iv.setImageBitmap(cached);
+        else if (it.miniThumb != null) {
+            Bitmap mini = BitmapFactory.decodeByteArray(
+                    it.miniThumb, 0, it.miniThumb.length);
+            if (mini != null) iv.setImageBitmap(mini);
+            if (it.thumbFileId != 0) loadThumb(it, iv);
+        } else if (it.thumbFileId != 0) loadThumb(it, iv);
+        return box;
+    }
+    private void loadThumb(Item it, ImageView iv) {
+        thumbWaiters.put(it.thumbFileId, iv);
+        TdClient.send(new TdApi.DownloadFile(it.thumbFileId, 1, 0, 0, false), r -> {
+            if (r instanceof TdApi.File) {
+                TdApi.File f = (TdApi.File) r;
+                if (f.local != null && f.local.isDownloadingCompleted)
+                    runOnUiThread(() -> applyThumb(f));
+            }
+        });
+    }
+    private void applyThumb(TdApi.File f) {
+        if (f.local == null || f.local.path == null) return;
+        Bitmap bmp = BitmapFactory.decodeFile(f.local.path);
+        if (bmp == null) return;
+        if (thumbCache.size() > 120) thumbCache.clear();
+        thumbCache.put(f.id, bmp);
+        ImageView iv = thumbWaiters.remove(f.id);
+        if (iv != null) iv.setImageBitmap(bmp);
+    }
+
+    /** Explicit user export to Downloads/Nestnix (visible outside app). */
+    private void exportToDownloads(Item it) {
         setStatus("Download হচ্ছে: " + it.name);
         downloading.add(it.fileId);
         send(new TdApi.DownloadFile(it.fileId, 1, 0, 0, false), r -> {
@@ -1564,6 +1833,21 @@ public class MainActivity extends Activity {
         });
     }
     private void onFileUpdate(TdApi.File f) {
+        if (thumbWaiters.containsKey(f.id)
+                && f.local != null && f.local.isDownloadingCompleted) {
+            applyThumb(f);
+            return;
+        }
+        Item off = offlineDownloading.get(f.id);
+        if (off != null && f.local != null) {
+            if (f.local.isDownloadingCompleted) {
+                finishOffline(off, f.local.path);
+            } else if (off.size > 0) {
+                setStatus("⬇ Offline হচ্ছে: " + off.name + " • "
+                        + (f.local.downloadedPrefixSize * 100 / off.size) + "%");
+            }
+            return;
+        }
         if (f.local != null && f.local.isDownloadingCompleted && downloading.contains(f.id)) {
             downloading.remove(f.id);
             for (Item it : items)

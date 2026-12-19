@@ -134,7 +134,7 @@ public final class TdClient {
                 true, true, true, false,
                 BuildConfig.TELEGRAM_API_ID, BuildConfig.TELEGRAM_API_HASH,
                 Locale.getDefault().toLanguageTag(),
-                Build.MODEL, Build.VERSION.RELEASE, "1.5.0"), r -> {
+                Build.MODEL, Build.VERSION.RELEASE, "1.6.0"), r -> {
             if (r instanceof TdApi.Error) {
                 paramsInFlight = false; // allow a retry
                 if (onError != null) onError.onResult(r);

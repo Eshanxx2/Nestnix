@@ -12,6 +12,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Streaming player wake lock -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <application
         android:label="Nestnix"
         android:icon="@drawable/ic_launcher"
@@ -25,6 +27,8 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity android:name=".MediaActivity" android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
         <service android:name=".AutoBackupService" android:exported="false"
             android:foregroundServiceType="dataSync" />
         <service android:name=".BackupJobService" android:exported="true"
