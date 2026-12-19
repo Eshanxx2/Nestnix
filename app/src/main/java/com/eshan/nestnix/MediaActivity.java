@@ -84,6 +84,7 @@ public class MediaActivity extends Activity {
         public long size;
         public String localPath;    // offline copy, if any
         public byte[] miniThumb;
+        public int previewFileId; // larger photo size / video poster
         public Entry() {}
         public Entry(int fileId, String name, String kind, long size,
                      String localPath, byte[] miniThumb) {
@@ -337,18 +338,56 @@ public class MediaActivity extends Activity {
         }
         setStatus("লোড হচ্ছে…");
         if ("video".equals(cur.kind) || "audio".equals(cur.kind)) showLoading("লোড হচ্ছে…");
-        if ("photo".equals(cur.kind) && cur.miniThumb != null) {
-            Bitmap mini = BitmapFactory.decodeByteArray(cur.miniThumb, 0, cur.miniThumb.length);
-            if (mini != null) {
-                photoView = new ZoomImageView(this);
-                photoView.setImageBitmap(mini);
-                photoView.swipeListener = dir -> swipePhoto(dir);
-                stage.addView(photoView, new FrameLayout.LayoutParams(-1, -1));
+        if ("photo".equals(cur.kind)) {
+            // Big sharp preview first (<=1280px size), original replaces
+            // it when the full download completes. Minithumbnail only as
+            // an instant placeholder behind it.
+            photoView = new ZoomImageView(this);
+            photoView.swipeListener = dir -> swipePhoto(dir);
+            if (cur.miniThumb != null) {
+                Bitmap mini = BitmapFactory.decodeByteArray(
+                        cur.miniThumb, 0, cur.miniThumb.length);
+                if (mini != null) photoView.setImageBitmap(mini);
             }
+            stage.addView(photoView, new FrameLayout.LayoutParams(-1, -1));
+            loadPreviewImage();
         }
+        if ("video".equals(cur.kind) || "audio".equals(cur.kind)) loadPreviewImage();
         if ("audio".equals(cur.kind)) showAudioCover();
         if ("video".equals(cur.kind)) setupSurface();
         startDownload();
+    }
+
+    /** Downloads the larger preview/poster file and shows it big:
+     *  photo -> sharp preview until original arrives; video/audio ->
+     *  poster/cover behind the loading overlay. */
+    private void loadPreviewImage() {
+        if (cur.previewFileId == 0 || cur.previewFileId == cur.fileId) return;
+        final Entry forEntry = cur;
+        TdClient.send(new TdApi.DownloadFile(cur.previewFileId, 24, 0, 0, false), r -> {
+            if (!(r instanceof TdApi.File)) return;
+            TdApi.File f = (TdApi.File) r;
+            if (f.local == null || !f.local.isDownloadingCompleted
+                    || f.local.path == null) return;
+            new Thread(() -> {
+                Bitmap bmp = decodeSampled(f.local.path, 1600);
+                if (bmp == null) return;
+                runOnUiThread(() -> {
+                    if (cur != forEntry || downloadComplete) return;
+                    if ("photo".equals(cur.kind) && photoView != null) {
+                        photoView.setImageBitmap(bmp);
+                    } else if (("video".equals(cur.kind) || "audio".equals(cur.kind))
+                            && !playerPrepared) {
+                        ImageView poster = new ImageView(this);
+                        poster.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                        poster.setImageBitmap(bmp);
+                        poster.setTag("poster");
+                        stage.addView(poster, 0,
+                                new FrameLayout.LayoutParams(-1, -1));
+                    }
+                });
+            }).start();
+        });
     }
 
     private void showAudioCover() {

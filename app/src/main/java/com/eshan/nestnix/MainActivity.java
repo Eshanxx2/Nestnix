@@ -134,7 +134,7 @@ public class MainActivity extends Activity {
     static class Item {
         long messageId; int fileId; String name; long size; int date;
         String kind; String emoji; long chatId; String folderTitle;
-        int thumbFileId; byte[] miniThumb; String mime; int duration;
+        int thumbFileId; int previewFileId; byte[] miniThumb; String mime; int duration;
     }
     private final List<Folder> folders = new ArrayList<>();
     private Folder currentFolder;
@@ -144,7 +144,7 @@ public class MainActivity extends Activity {
     private final Set<Integer> downloading = new HashSet<>(); // export-to-Downloads
     private final java.util.Map<Integer, Item> offlineDownloading = new java.util.HashMap<>();
     private final java.util.Map<Integer, long[]> speedTrack = new java.util.HashMap<>();
-    private final java.util.Map<Integer, ImageView> thumbWaiters = new java.util.HashMap<>();
+    private final java.util.Map<Integer, java.util.List<ImageView>> thumbWaiters = new java.util.HashMap<>();
     private final java.util.Map<Integer, Bitmap> thumbCache = new java.util.HashMap<>();
 
     @Override protected void onCreate(Bundle b) {
@@ -816,9 +816,23 @@ public class MainActivity extends Activity {
             int n = Math.min(5, recent.size());
             for (int i = 0; i < n; i++) {
                 Item it = recent.get(i);
-                rec.addView(libraryRow(it.emoji, it.name,
-                        humanSize(it.size) + " • 📁 " + it.folderTitle,
-                        v -> openItem(it, recent)));
+                LinearLayout rr = new LinearLayout(this);
+                rr.setOrientation(LinearLayout.HORIZONTAL);
+                rr.setGravity(Gravity.CENTER_VERTICAL);
+                rr.setPadding(0, dp(6), 0, dp(6));
+                rr.addView(thumbView(it, false));
+                LinearLayout rt = new LinearLayout(this);
+                rt.setOrientation(LinearLayout.VERTICAL);
+                rt.setPadding(dp(14), 0, 0, 0);
+                rt.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+                TextView rn = tv(it.name, 15, INK, true); rn.setMaxLines(1);
+                rt.addView(rn);
+                rt.addView(tv(humanSize(it.size) + " • 📁 " + it.folderTitle,
+                        12, MUTED, false));
+                rr.addView(rt);
+                rr.addView(tv("›", 24, MUTED, true));
+                rr.setOnClickListener(v -> openItem(it, recent));
+                rec.addView(rr);
                 if (i < n - 1) rec.addView(divider());
             }
             root.addView(rec);
@@ -891,7 +905,7 @@ public class MainActivity extends Activity {
         if (cover.exists()) {
             ImageView banner = new ImageView(this);
             banner.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            Bitmap cb = BitmapFactory.decodeFile(cover.getAbsolutePath());
+            Bitmap cb = decodeSampledFile(cover.getAbsolutePath(), 800);
             if (cb != null) banner.setImageBitmap(cb);
             banner.setBackground(rounded(folderColor(f, idx), 16));
             banner.setLayoutParams(new LinearLayout.LayoutParams(-1, dp(92)));
@@ -1700,8 +1714,10 @@ public class MainActivity extends Activity {
             else if (it.mime != null && it.mime.startsWith("video/")) { it.kind = "video"; it.emoji = "🎬"; }
             else if (it.mime != null && it.mime.startsWith("audio/")) { it.kind = "audio"; it.emoji = "🎵"; }
             else { it.kind = "doc"; it.emoji = "📄"; }
-            if (d.thumbnail != null && d.thumbnail.file != null)
+            if (d.thumbnail != null && d.thumbnail.file != null) {
                 it.thumbFileId = d.thumbnail.file.id;
+                it.previewFileId = d.thumbnail.file.id;
+            }
             if (d.minithumbnail != null) it.miniThumb = d.minithumbnail.data;
         } else if (c instanceof TdApi.MessagePhoto) {
             TdApi.Photo photo = ((TdApi.MessagePhoto) c).photo;
@@ -1711,8 +1727,12 @@ public class MainActivity extends Activity {
             it.fileId = best.photo.id; it.size = best.photo.size;
             it.name = "photo_" + m.id + ".jpg"; it.kind = "photo"; it.emoji = "🖼️";
             it.mime = "image/jpeg";
-            for (TdApi.PhotoSize ps : sizes)
-                if (ps.width <= 320) it.thumbFileId = ps.photo.id;
+            for (TdApi.PhotoSize ps : sizes) {
+                if (ps.width <= 800) it.thumbFileId = ps.photo.id;
+                if (ps.width <= 1280) it.previewFileId = ps.photo.id;
+            }
+            if (it.thumbFileId == 0) it.thumbFileId = best.photo.id;
+            if (it.previewFileId == 0) it.previewFileId = best.photo.id;
             if (photo.minithumbnail != null) it.miniThumb = photo.minithumbnail.data;
         } else if (c instanceof TdApi.MessageVideo) {
             TdApi.Video v = ((TdApi.MessageVideo) c).video;
@@ -1721,16 +1741,20 @@ public class MainActivity extends Activity {
                     ? "video_" + m.id + ".mp4" : v.fileName;
             it.kind = "video"; it.emoji = "🎬"; it.mime = v.mimeType;
             it.duration = v.duration;
-            if (v.thumbnail != null && v.thumbnail.file != null)
+            if (v.thumbnail != null && v.thumbnail.file != null) {
                 it.thumbFileId = v.thumbnail.file.id;
+                it.previewFileId = v.thumbnail.file.id;
+            }
             if (v.minithumbnail != null) it.miniThumb = v.minithumbnail.data;
         } else if (c instanceof TdApi.MessageAudio) {
             TdApi.Audio a = ((TdApi.MessageAudio) c).audio;
             it.fileId = a.audio.id; it.size = a.audio.size;
             it.name = a.fileName; it.kind = "audio"; it.emoji = "🎵";
             it.mime = a.mimeType; it.duration = a.duration;
-            if (a.albumCoverThumbnail != null && a.albumCoverThumbnail.file != null)
+            if (a.albumCoverThumbnail != null && a.albumCoverThumbnail.file != null) {
                 it.thumbFileId = a.albumCoverThumbnail.file.id;
+                it.previewFileId = a.albumCoverThumbnail.file.id;
+            }
             if (a.albumCoverMinithumbnail != null)
                 it.miniThumb = a.albumCoverMinithumbnail.data;
         } else return null;
@@ -1780,7 +1804,7 @@ public class MainActivity extends Activity {
                 row.setTag("item");
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setGravity(Gravity.CENTER_VERTICAL);
-                row.addView(thumbView(it));
+                row.addView(thumbView(it, gridView()));
                 LinearLayout t = new LinearLayout(this);
                 t.setOrientation(LinearLayout.VERTICAL);
                 t.setPadding(dp(14), 0, 0, 0);
@@ -1970,8 +1994,10 @@ public class MainActivity extends Activity {
                 OfflineStore.key(it.chatId, it.messageId));
         String local = off == null ? null
                 : OfflineStore.fileOf(this, off).getAbsolutePath();
-        return new MediaActivity.Entry(it.fileId, it.name, it.kind, it.size,
-                local, it.miniThumb);
+        MediaActivity.Entry e = new MediaActivity.Entry(it.fileId, it.name,
+                it.kind, it.size, local, it.miniThumb);
+        e.previewFileId = it.previewFileId;
+        return e;
     }
     private void itemMenu(Item it) {
         String key = OfflineStore.key(it.chatId, it.messageId);
@@ -2119,12 +2145,46 @@ public class MainActivity extends Activity {
             LinearLayout row = card(CARD_BG);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
+            FrameLayout obox = new FrameLayout(this);
+            obox.setLayoutParams(new LinearLayout.LayoutParams(dp(76), dp(76)));
+            obox.setBackground(rounded(CHIP_BG, 16));
+            obox.setClipToOutline(true);
+            ImageView oiv = new ImageView(this);
+            oiv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            oiv.setLayoutParams(new FrameLayout.LayoutParams(-1, -1));
+            obox.addView(oiv);
             String emoji = "photo".equals(e.kind) ? "🖼️" : "video".equals(e.kind)
                     ? "🎬" : "audio".equals(e.kind) ? "🎵" : "📄";
-            TextView chip = tv(emoji, 20, INK, false);
-            chip.setBackground(rounded(CHIP_BG, 16));
-            chip.setPadding(dp(12), dp(10), dp(12), dp(10));
-            row.addView(chip);
+            TextView chip = tv(emoji, 24, MUTED, false);
+            chip.setGravity(Gravity.CENTER);
+            chip.setLayoutParams(new FrameLayout.LayoutParams(-1, -1));
+            obox.addView(chip);
+            if ("photo".equals(e.kind) || "video".equals(e.kind)) {
+                File of = OfflineStore.fileOf(this, e);
+                new Thread(() -> {
+                    Bitmap bmp = null;
+                    try {
+                        if ("photo".equals(e.kind))
+                            bmp = decodeSampledFile(of.getAbsolutePath(), 400);
+                        else {
+                            android.media.MediaMetadataRetriever mmr =
+                                    new android.media.MediaMetadataRetriever();
+                            mmr.setDataSource(of.getAbsolutePath());
+                            bmp = mmr.getFrameAtTime(1000000,
+                                    android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                            mmr.release();
+                        }
+                    } catch (Exception ignored) {}
+                    if (bmp != null) {
+                        Bitmap fb = bmp;
+                        runOnUiThread(() -> {
+                            oiv.setImageBitmap(fb);
+                            chip.setVisibility(View.GONE);
+                        });
+                    }
+                }).start();
+            }
+            row.addView(obox);
             LinearLayout t = new LinearLayout(this);
             t.setOrientation(LinearLayout.VERTICAL);
             t.setPadding(dp(14), 0, 0, 0);
@@ -2173,36 +2233,72 @@ public class MainActivity extends Activity {
                             .setNegativeButton(T("Cancel"), null).show()));
         root.addView(pillBtn("⬅  Back to Home", CARD_BG, INK, v -> showHome()));
     }
-    /** Row thumbnail: minithumbnail instantly, real thumbnail downloaded
-     *  into TDLib's private dir and cached in memory. */
-    private View thumbView(Item it) {
+    /** Preview thumbnail. Grid: fills the whole card width (big preview);
+     *  list: 76dp square. Uses the largest sensible TDLib photo size
+     *  (<=800px for photos) downloaded at high priority; the tiny
+     *  minithumbnail is never stretched over the big card — a shimmer
+     *  placeholder shows until the real thumbnail arrives. Decoded
+     *  bitmaps are memory-cached; TDLib caches the files themselves in
+     *  its app-private dir (never the gallery). */
+    private View thumbView(Item it, boolean big) {
+        int cols = Math.max(2, Math.min(4, store.prefs().getInt("columns", 2)));
         FrameLayout box = new FrameLayout(this);
-        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(dp(56), dp(56));
+        LinearLayout.LayoutParams bp = big
+                ? new LinearLayout.LayoutParams(-1, dp(cols <= 2 ? 168 : 118))
+                : new LinearLayout.LayoutParams(dp(76), dp(76));
+        if (big) bp.setMargins(0, 0, 0, dp(10));
         box.setLayoutParams(bp);
+        box.setBackground(rounded(CHIP_BG, 16));
+        box.setClipToOutline(true);
         ImageView iv = new ImageView(this);
         iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        iv.setBackground(rounded(CHIP_BG, 14));
         iv.setLayoutParams(new FrameLayout.LayoutParams(-1, -1));
         box.addView(iv);
-        TextView play = tv("video".equals(it.kind) ? "▶" : it.emoji,
-                "video".equals(it.kind) ? 16 : 20, Color.WHITE, true);
-        play.setGravity(Gravity.CENTER);
-        play.setShadowLayer(6, 0, 1, Color.BLACK);
-        play.setLayoutParams(new FrameLayout.LayoutParams(-1, -1));
-        box.addView(play);
+        // Placeholder (shimmer tone + emoji) until real thumb lands.
+        TextView ph = tv(it.emoji, big ? 40 : 26, MUTED, false);
+        ph.setGravity(Gravity.CENTER);
+        ph.setLayoutParams(new FrameLayout.LayoutParams(-1, -1));
+        ph.setTag("ph");
+        box.addView(ph);
+        if ("video".equals(it.kind)) {
+            TextView play = tv("▶", 15, Color.WHITE, true);
+            play.setGravity(Gravity.CENTER);
+            play.setBackground(rounded(Color.argb(150, 0, 0, 0), 999));
+            FrameLayout.LayoutParams pp = new FrameLayout.LayoutParams(dp(34), dp(34));
+            pp.gravity = Gravity.BOTTOM | Gravity.START;
+            pp.setMargins(dp(8), 0, 0, dp(8));
+            play.setLayoutParams(pp);
+            box.addView(play);
+            if (it.duration > 0) {
+                TextView dur = tv((it.duration / 60) + ":"
+                        + String.format(Locale.US, "%02d", it.duration % 60),
+                        11, Color.WHITE, true);
+                dur.setBackground(rounded(Color.argb(150, 0, 0, 0), 8));
+                dur.setPadding(dp(6), dp(2), dp(6), dp(2));
+                FrameLayout.LayoutParams dp2 = new FrameLayout.LayoutParams(-2, -2);
+                dp2.gravity = Gravity.BOTTOM | Gravity.END;
+                dp2.setMargins(0, 0, dp(8), dp(8));
+                dur.setLayoutParams(dp2);
+                box.addView(dur);
+            }
+        }
         Bitmap cached = thumbCache.get(it.thumbFileId);
-        if (cached != null) iv.setImageBitmap(cached);
-        else if (it.miniThumb != null) {
+        if (cached != null) { iv.setImageBitmap(cached); ph.setVisibility(View.GONE); }
+        else if (it.thumbFileId != 0) loadThumb(it, iv, ph);
+        else if (it.miniThumb != null && !big) {
             Bitmap mini = BitmapFactory.decodeByteArray(
                     it.miniThumb, 0, it.miniThumb.length);
-            if (mini != null) iv.setImageBitmap(mini);
-            if (it.thumbFileId != 0) loadThumb(it, iv);
-        } else if (it.thumbFileId != 0) loadThumb(it, iv);
+            if (mini != null) { iv.setImageBitmap(mini); ph.setVisibility(View.GONE); }
+        }
         return box;
     }
-    private void loadThumb(Item it, ImageView iv) {
-        thumbWaiters.put(it.thumbFileId, iv);
-        TdClient.send(new TdApi.DownloadFile(it.thumbFileId, 1, 0, 0, false), r -> {
+    private void loadThumb(Item it, ImageView iv, TextView ph) {
+        iv.setTag(ph);
+        java.util.List<ImageView> waiters = thumbWaiters.get(it.thumbFileId);
+        if (waiters == null) { waiters = new ArrayList<>(); thumbWaiters.put(it.thumbFileId, waiters); }
+        waiters.add(iv);
+        if (waiters.size() > 1) return; // download already in flight
+        TdClient.send(new TdApi.DownloadFile(it.thumbFileId, 16, 0, 0, false), r -> {
             if (r instanceof TdApi.File) {
                 TdApi.File f = (TdApi.File) r;
                 if (f.local != null && f.local.isDownloadingCompleted)
@@ -2212,12 +2308,25 @@ public class MainActivity extends Activity {
     }
     private void applyThumb(TdApi.File f) {
         if (f.local == null || f.local.path == null) return;
-        Bitmap bmp = BitmapFactory.decodeFile(f.local.path);
+        Bitmap bmp = decodeSampledFile(f.local.path, 900);
         if (bmp == null) return;
-        if (thumbCache.size() > 120) thumbCache.clear();
+        if (thumbCache.size() > 90) thumbCache.clear();
         thumbCache.put(f.id, bmp);
-        ImageView iv = thumbWaiters.remove(f.id);
-        if (iv != null) iv.setImageBitmap(bmp);
+        java.util.List<ImageView> waiters = thumbWaiters.remove(f.id);
+        if (waiters != null) for (ImageView iv : waiters) {
+            iv.setImageBitmap(bmp);
+            if (iv.getTag() instanceof View) ((View) iv.getTag()).setVisibility(View.GONE);
+        }
+    }
+    private Bitmap decodeSampledFile(String path, int maxDim) {
+        BitmapFactory.Options o = new BitmapFactory.Options();
+        o.inJustDecodeBounds = true;
+        BitmapFactory.decodeFile(path, o);
+        int sample = 1;
+        while (o.outWidth / sample > maxDim || o.outHeight / sample > maxDim) sample *= 2;
+        BitmapFactory.Options o2 = new BitmapFactory.Options();
+        o2.inSampleSize = sample;
+        return BitmapFactory.decodeFile(path, o2);
     }
 
     /** Explicit user export to Downloads/Nestnix (visible outside app). */
